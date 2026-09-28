@@ -1,0 +1,110 @@
+#!/bin/bash
+# myquota - your TRUBA core-hour quota, concurrent-core limit and disk quota.
+# Run it on a TRUBA (ARF) login node, not on your own computer.
+# Needs no admin rights: it reads the Slurm association tree (sacctmgr), your
+# usage (sshare), your running jobs (squeue) and Lustre quotas (lfs quota).
+#
+# Usage: myquota [account]      (default: your default Slurm account)
+
+export LC_ALL=en_US.UTF-8       # thousands separators in printf %'d
+
+acct=${1:-$(sacctmgr -nP show user "$USER" format=defaultaccount)}
+[[ -n $acct ]] || { echo "No Slurm account found for $USER." >&2; exit 1; }
+
+# The "cpu" value from a TRES list such as "cpu=512,mem=..." (empty if absent).
+cpu_of() { grep -oP '(^|,)cpu=\K[0-9]+' <<<"$1"; }
+# The smaller of two numbers, where empty means "no limit".
+min() {
+    if [[ -z $1 ]]; then echo "$2"
+    elif [[ -z $2 ]]; then echo "$1"
+    else echo $(( $1 < $2 ? $1 : $2 ))
+    fi
+}
+num() { printf "%'d" "$1"; }
+
+# --- Slurm limits: walk from your user association up to root -------------
+# A limit set on your account, or on any account above it, applies to you.
+assoc=$(sacctmgr -nP show assoc format=account,user,parentname,grptres,grptresmins)
+lineage=$(awk -F'|' -v a="$acct" -v u="$USER" '$1 == a && $2 == u' <<<"$assoc")
+[[ -n $lineage ]] || { echo "You ($USER) are not in Slurm account $acct." >&2; exit 1; }
+a=$acct
+while [[ -n $a ]]; do
+    row=$(awk -F'|' -v a="$a" '$1 == a && $2 == ""' <<<"$assoc")
+    [[ -n $row ]] || break
+    lineage+=$'\n'$row
+    a=$(cut -d'|' -f3 <<<"$row")
+done
+
+cores_limit= cpumin_limit=
+while IFS='|' read -r _ _ _ grptres grptresmins; do
+    cores_limit=$(min "$cores_limit" "$(cpu_of "$grptres")")
+    cpumin_limit=$(min "$cpumin_limit" "$(cpu_of "$grptresmins")")
+done <<<"$lineage"
+
+# --- Usage (TRES-minutes) -------------------------------------------------
+# GrpTRESRaw: CPU-minutes used so far. TRESRunMins: CPU-minutes still booked
+# by your running jobs (cores x remaining walltime), which also count.
+IFS='|' read -r used_raw run_raw < <(sshare -nP -A "$acct" -u "$USER" -o User,GrpTRESRaw,TRESRunMins |
+    awk -F'|' -v u="$USER" '$1 == u {print $2 "|" $3}')
+used_min=$(cpu_of "$used_raw"); used_min=${used_min:-0}
+run_min=$(cpu_of "$run_raw");   run_min=${run_min:-0}
+cores_now=$(squeue -h -u "$USER" -A "$acct" -t R -o %C | awk '{s += $1} END {print s + 0}')
+
+echo "TRUBA quota for $USER (Slurm account: $acct)"
+echo
+echo "Core-hours"
+if [[ -n $cpumin_limit ]]; then
+    # Round each figure to whole hours so that used + booked + left = quota.
+    quota_h=$(( (cpumin_limit + 30) / 60 )) used_h=$(( (used_min + 30) / 60 )) run_h=$(( (run_min + 30) / 60 ))
+    printf "  %-30s %14s core-hours\n" "Your quota is" "$(num $quota_h)"
+    printf "  %-30s %14s core-hours\n" "Core-hours used" "$(num $used_h)"
+    printf "  %-30s %14s core-hours\n" "Booked by running jobs" "$(num $run_h)"
+    printf "  %-30s %14s core-hours\n" "Core-hours left" "$(num $(( quota_h - used_h - run_h )))"
+else
+    printf "  %-30s %14s\n" "Your quota is" "no limit set"
+    printf "  %-30s %14s core-hours\n" "Core-hours used" "$(num $(( (used_min + 30) / 60 )))"
+fi
+if [[ $acct != "$USER" ]]; then
+    echo "  (Used = your own usage. Others in account $acct also count against the quota.)"
+fi
+
+echo
+echo "Cores at the same time"
+if [[ -n $cores_limit ]]; then
+    printf "  %-30s %14s\n" "You can use at the same time" "$(num "$cores_limit") cores"
+else
+    printf "  %-30s %14s\n" "You can use at the same time" "no limit set"
+fi
+printf "  %-30s %14s\n" "In use now" "$(num "$cores_now") cores"
+
+# --- Disk: Lustre quota on the filesystem holding your home ---------------
+# TRUBA sets the quota on your primary group; a per-user quota is used if set.
+fs=$(df -P "$HOME" | awk 'NR == 2 {print $6}')
+lq() {  # prints: used_kb soft_kb hard_kb files files_soft files_hard
+    lfs quota -q "$1" "$2" "$fs" 2>/dev/null | grep -v '^[ug]id ' | tr -d '*' |
+        awk '{for (i = 1; i <= NF; i++) f[++n] = $i} END {print f[2], f[3], f[4], f[6], f[7], f[8]}'
+}
+read -r used soft hard files fsoft fhard < <(lq -u "$USER")
+owner="user $USER"
+if [[ ${hard:-0} -eq 0 && ${soft:-0} -eq 0 ]]; then
+    read -r used soft hard files fsoft fhard < <(lq -g "$(id -gn)")
+    owner="group $(id -gn)"
+fi
+kb() { numfmt --to=iec --from-unit=1024 --round=nearest --format="%.2f" "$1"; }   # KiB -> 1.95T
+
+echo
+echo "Disk ($fs, quota on $owner)"
+if [[ ${hard:-0} -gt 0 || ${soft:-0} -gt 0 ]]; then
+    limit=$hard; [[ ${limit:-0} -gt 0 ]] || limit=$soft
+    printf "  %-30s %14s" "Disk quota" "$(kb "$limit")"
+    [[ ${soft:-0} -gt 0 && $soft -ne $limit ]] && printf "   (soft limit %s)" "$(kb "$soft")"
+    echo
+    printf "  %-30s %14s\n" "Disk usage" "$(kb "$used")"
+    printf "  %-30s %14s\n" "Disk quota left" "$(kb $(( limit > used ? limit - used : 0 )))"
+    if [[ ${fhard:-0} -gt 0 ]]; then
+        printf "  %-30s %14s of %s\n" "Files" "$(num "$files")" "$(num "$fhard")"
+    fi
+else
+    printf "  %-30s %14s\n" "Disk quota" "no limit set"
+    printf "  %-30s %14s\n" "Disk usage" "$(kb "${used:-0}")"
+fi
