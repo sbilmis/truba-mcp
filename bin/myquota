@@ -1,12 +1,135 @@
 #!/bin/bash
-# myquota - your TRUBA core-hour quota, concurrent-core limit and disk quota.
+# myquota - your TRUBA core-hour quota, concurrent-core limit, QOS and job
+# limits and disk quota, followed by a tip.
 # Run it on a TRUBA (ARF) login node, not on your own computer.
-# Needs no admin rights: it reads the Slurm association tree (sacctmgr), your
-# usage (sshare), your running jobs (squeue) and Lustre quotas (lfs quota).
+# Needs no admin rights: it reads the Slurm association tree and QOS table
+# (sacctmgr), your usage (sshare), your jobs (squeue), the partitions
+# (scontrol) and Lustre quotas (lfs quota).
 #
-# Usage: myquota [account]      (default: your default Slurm account)
+# Usage:
+#   myquota            report for your default Slurm account, then a tip
+#   myquota ACCOUNT    report for another account you belong to
+#   myquota --tips     list every tip
+#
+# The tip is shown only when the output goes to a terminal. When one of your
+# waiting jobs is held by an account limit, the report explains that instead.
 
 export LC_ALL=en_US.UTF-8       # thousands separators in printf %'d
+
+usage() { sed -n '/^# Usage:/,/^#$/s/^# \{0,1\}//p' "$0"; }
+
+# --- Tips: one paragraph each, separated by a blank line -------------------
+# Only facts checked on TRUBA. Keep lines under 72 characters: "Tip: " goes in
+# front of the first line, and the other lines are indented to match.
+tips() {
+    cat <<'EOF'
+A job waiting with reason AssocGrpCpuLimit is held because running
+jobs in its account already use all the cores the account may use at
+once ("Cores at the same time" above). It starts as they end. A single
+job larger than that limit never starts: cancel it and ask for fewer.
+
+Reason AssocGrpCPUMinutesLimit: the core-hour quota is used up. For
+more, acknowledge TRUBA in your papers, add them on
+portal.truba.gov.tr under Yayınlar with a public ORCID profile, and
+write to trubadestek@tubitak.gov.tr.
+
+Reason Priority: the job is waiting for its turn. Reason Resources:
+it is next, but the nodes it asked for are not free yet. See each
+job's reason with:  squeue -u $USER
+
+On TRUBA a job's priority comes from its partition, how long it has
+waited (up to 14 days) and its size. Past usage (fair share) and
+walltime do not change it. See the parts:  sprio -l -j JOBID
+
+When would a job start? sbatch --test-only job.slurm answers without
+submitting anything. It does not check your core limit, so a job too
+large to ever run still gets a date.
+https://sbilmis.org/tutorials/slurm-estimated-start-time.html
+
+TRUBA accepts only these cores per node: hamsi exactly 56, orfoz 56 or
+112, barbun 20 or 40, akya-cuda 10 per GPU, barbun-cuda 20 per GPU.
+Check a request without submitting it:  sbatch --test-only job.slurm
+
+Single-core jobs and quick tests belong on the debug partition (at
+most 4 hours, usually starts within minutes):
+sbatch -p debug -N 1 -n 1 --time=00:30:00 job.slurm
+
+Many small tasks? Run them inside one job instead of one job each,
+for example 56 at a time on a hamsi node:
+ls inputs/* | xargs -P 56 -I{} ./my_program {}
+
+Files in /arf/scratch are deleted after 30 days at most, and nothing
+on /arf is backed up. Copy the results you keep to your own computer
+or your institution's storage.
+
+sbatch runs jobs only from under /arf/scratch. Keep your scripts in
+home and submit with ssub, which copies the folder to scratch first:
+https://sbilmis.org/tutorials/run-jobs-from-scratch.html
+
+Don't compile or run programs, Jupyter or MATLAB on the login nodes:
+that is why accounts get suspended. Get a compute node instead:
+srun -p debug -N 1 -n 1 --time=00:30:00 --pty bash -i
+
+The longest walltime is 3 days (debug: 4 hours), and it is not
+extended. Write checkpoints and chain jobs that continue from them:
+sbatch --dependency=afterany:JOBID next.slurm
+
+A waiting job's time limit can be changed within the partition limit:
+scontrol update JobId=JOBID TimeLimit=02:00:00
+Ignore the "Interaktif isler ..." message it prints. Moving a job to
+another partition is rejected: cancel it and submit again.
+
+"Booked by running jobs" is cores x remaining walltime: the most your
+running jobs can still use. It is taken off "quota left" until they
+end, and whatever they don't use comes back then.
+
+Home and scratch share one disk quota. Find what is large with
+du -sh ~/* /arf/scratch/$USER/*  and pack many small files into one
+with tar. Conda and pip installs create huge numbers of small files:
+use the modules or containers instead.
+
+TRUBA warns about jobs that use far less CPU than they reserved.
+Compare TotalCPU with Elapsed x AllocCPUS for a finished job:
+sacct -j JOBID --format=JobID,Elapsed,TotalCPU,AllocCPUS,MaxRSS
+
+Jobs failing within seconds on the same node? Find the node with
+sacct -j JOBID --format=JobID,State,NodeList, leave it out with
+--exclude=NODENAME and report it to trubadestek@tubitak.gov.tr.
+
+Idle-looking nodes in sinfo are often taken: plnd means planned for a
+waiting higher-priority job, resv reserved, drain or down out of
+service. Forcing --nodelist onto them doesn't help.
+
+squeue --start -j JOBID shows N/A for a new job. That is normal on
+TRUBA: the scheduler hasn't reached the job yet. sbatch --test-only
+still gives an estimate.
+
+Memory is optional: without --mem a job gets the partition's default
+per core, so it grows with the cores (hamsi: 3400 MB per core).
+Limits per partition:  scontrol show partition NAME
+
+--gres=gpu:N asks for N GPUs on each node, so all N must be free on
+the same node. akya-cuda nodes have 4 GPUs, barbun-cuda nodes 2.
+
+"Job violates accounting/QOS policy" is Slurm's generic error. The
+line above it gives the real reason, often a TRUBA message such as
+"Lutfen islerinizi /arf/scratch/ dizini altinda calistiriniz!"
+
+Your QOS sets how many jobs you may have at once ("QOS and job limits"
+above). Going over it fails at submission (QOSMaxSubmitJobPerUserLimit)
+or keeps jobs waiting (QOSMaxJobsPerUserLimit).
+
+Writing to trubadestek@tubitak.gov.tr? Include your username, the job
+ID, the node list, the working directory, the script name and the
+error:  sacct -j JOBID --format=JobID,NodeList,State,ExitCode
+EOF
+}
+
+case $1 in
+    -h|--help) usage; exit 0 ;;
+    --tips)    tips | awk -v RS= '{gsub(/\n/, "\n    "); printf "%2d. %s\n\n", NR, $0}'; exit 0 ;;
+    -*)        echo "myquota: unknown option $1" >&2; usage >&2; exit 1 ;;
+esac
 
 acct=${1:-$(sacctmgr -nP show user "$USER" format=defaultaccount)}
 [[ -n $acct ]] || { echo "No Slurm account found for $USER." >&2; exit 1; }
@@ -24,7 +147,7 @@ num() { printf "%'d" "$1"; }
 
 # --- Slurm limits: walk from your user entry up to the top of the account tree
 # A limit set on your account, or on any account above it, applies to you.
-assoc=$(sacctmgr -nP show assoc format=account,user,parentname,grptres,grptresmins)
+assoc=$(sacctmgr -nP show assoc format=account,user,parentname,grptres,grptresmins,qos,defaultqos)
 lineage=$(awk -F'|' -v a="$acct" -v u="$USER" '$1 == a && $2 == u' <<<"$assoc")
 [[ -n $lineage ]] || { echo "You ($USER) are not in Slurm account $acct." >&2; exit 1; }
 a=$acct
@@ -35,11 +158,16 @@ while [[ -n $a ]]; do
     a=$(cut -d'|' -f3 <<<"$row")
 done
 
-cores_limit= cpumin_limit=
-while IFS='|' read -r _ _ _ grptres grptresmins; do
+# Limits: the smallest anywhere on the way up. QOS: the nearest entry that
+# sets one (normally your own user entry).
+cores_limit= cpumin_limit= qos_list= qos_default=
+while IFS='|' read -r _ _ _ grptres grptresmins qos defqos; do
     cores_limit=$(min "$cores_limit" "$(cpu_of "$grptres")")
     cpumin_limit=$(min "$cpumin_limit" "$(cpu_of "$grptresmins")")
+    qos_list=${qos_list:-$qos}
+    qos_default=${qos_default:-$defqos}
 done <<<"$lineage"
+[[ -z $qos_default && $qos_list != *,* ]] && qos_default=$qos_list
 
 # --- Usage (TRES-minutes) -------------------------------------------------
 # GrpTRESRaw: CPU-minutes used so far. TRESRunMins: CPU-minutes still booked
@@ -53,6 +181,8 @@ cores_now=$(squeue -h -u "$USER" -A "$acct" -t R -o %C | awk '{s += $1} END {pri
 # One report line: label, value, then the unit and any note. Every section uses
 # the same "quota / quota used / quota left" pattern.
 line() { printf "  %-24s %14s%s\n" "$1" "$2" "${3:+  $3}"; }
+# A list item in sentences, wrapped and indented under the section.
+bullet() { fold -s -w 72 <<<"$1" | sed 's/ *$//; 1s/^/  - /; 2,$s/^/    /'; }
 
 echo "TRUBA quota for $USER (Slurm account: $acct)"
 echo
@@ -80,9 +210,47 @@ if [[ -n $cores_limit ]]; then
     line "Core quota" "$(num "$cores_limit")" "cores"
     line "Core quota used" "$(num "$cores_now")" "cores"
     line "Core quota left" "$(num $(( cores_limit > cores_now ? cores_limit - cores_now : 0 )))" "cores"
+    # sbatch accepts such a job without a warning; it then waits forever.
+    echo "  (A single job that asks for more cores than this never starts.)"
 else
     line "Core quota" "no limit"
     line "Core quota used" "$(num "$cores_now")" "cores"
+fi
+
+# --- QOS: job priority and job-count limits ---------------------------------
+# Your QOS can add priority and cap how many jobs you may have at once. A
+# partition can have its own QOS with more caps, unless your QOS overrides
+# them (flag OverPartQOS).
+qosinfo=$(sacctmgr -nP show qos format=name,priority,maxjobspu,maxsubmitpu,flags)
+qos_field() { awk -F'|' -v q="$1" -v f="$2" '$1 == q {print $f}' <<<"$qosinfo"; }
+
+echo
+echo "QOS and job limits"
+if [[ $qos_list == *,* ]]; then
+    line "QOS you may use" "${qos_list//,/, }" "default ${qos_default:-normal}; choose with sbatch --qos=NAME"
+else
+    line "QOS" "${qos_list:-none}" "${qos_default:+(default)}"
+fi
+for q in ${qos_list//,/ }; do
+    tag=; [[ $qos_list == *,* ]] && tag=" (QOS $q)"
+    prio=$(qos_field "$q" 2) maxjobs=$(qos_field "$q" 3) maxsubmit=$(qos_field "$q" 4)
+    (( ${prio:-0} > 0 )) && line "QOS priority" "$(num "$prio")" "higher starts sooner$tag"
+    [[ -n $maxsubmit ]] && line "Jobs in the queue" "$(num "$maxsubmit")" "at most, running + waiting$tag"
+    [[ -n $maxjobs ]] && line "Jobs running" "$(num "$maxjobs")" "at most$tag"
+done
+if [[ $(qos_field "$qos_default" 5) != *OverPartQOS* ]]; then
+    while read -r part pq; do
+        maxjobs=$(qos_field "$pq" 3) maxsubmit=$(qos_field "$pq" 4)
+        [[ -n $maxsubmit ]] && line "Jobs queued on $part" "$(num "$maxsubmit")" "at most, running + waiting"
+        [[ -n $maxjobs ]] && line "Jobs running on $part" "$(num "$maxjobs")" "at most"
+    done < <(scontrol show partition -o | awk '{
+        p = q = ""
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^PartitionName=/) p = substr($i, 15)
+            if ($i ~ /^QoS=/) q = substr($i, 5)
+        }
+        if (q != "" && q != "N/A") print p, q
+    }')
 fi
 
 # --- Disk: Lustre quota on the filesystem holding your home ---------------
@@ -123,3 +291,36 @@ echo
 echo "Disk ($fs, quota on $owner)"
 quota_lines "Disk" "$used" "$soft" "$hard" kb
 quota_lines "File" "$files" "$fsoft" "$fhard" num "files"
+
+# --- Waiting jobs held by an account limit, otherwise a tip -----------------
+pending=$(squeue -h -u "$USER" -A "$acct" -t PD -o '%i|%C|%r')
+# "job 12" or "jobs 12, 13, ... and 4 more": waiting jobs matching an awk test
+# on $2 (cores) and $3 (reason); l is the core quota (0 = no limit).
+jobs_where() {
+    [[ -n $pending ]] || return
+    awk -F'|' -v l="${cores_limit:-0}" "$1"' {id[++n] = $1}
+        END {
+            if (!n) exit
+            printf "job%s ", (n > 1 ? "s" : "")
+            for (i = 1; i <= n && i <= 5; i++) printf "%s%s", (i > 1 ? ", " : ""), id[i]
+            if (n > 5) printf " and %d more", n - 5
+        }' <<<"$pending"
+}
+
+too_big=$(jobs_where 'l && $2 > l')
+cpu_held=$(jobs_where '$3 == "AssocGrpCpuLimit" && !(l && $2 > l)')
+quota_held=$(jobs_where '$3 == "AssocGrpCPUMinutesLimit"')
+qos_held=$(jobs_where '$3 ~ /^QOSMaxJobsPerUser/')
+
+if [[ -n $too_big$cpu_held$quota_held$qos_held ]]; then
+    echo
+    echo "Waiting jobs"
+    [[ -n $too_big ]] && bullet "Will never start ($too_big): the request is larger than the $(num "$cores_limit") cores your account may use at once. Cancel with scancel and submit with fewer cores."
+    [[ -n $cpu_held ]] && bullet "AssocGrpCpuLimit ($cpu_held): running jobs in account $acct already use the cores it may use at once. Waiting until enough of them end."
+    [[ -n $quota_held ]] && bullet "AssocGrpCPUMinutesLimit ($quota_held): the core-hour quota of account $acct is used up. Waiting until it is raised; see myquota --tips."
+    [[ -n $qos_held ]] && bullet "QOSMaxJobsPerUserLimit ($qos_held): you already run as many jobs as your QOS or partition allows. Waiting until some of them end."
+elif [[ -t 1 ]]; then
+    n=$(tips | awk -v RS= 'END {print NR}')
+    echo
+    tips | awk -v RS= -v k=$(( RANDOM % n + 1 )) 'NR == k' | sed '1s/^/Tip: /; 2,$s/^/     /'
+fi
