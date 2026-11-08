@@ -17,13 +17,14 @@
 
 export LC_ALL=en_US.UTF-8       # thousands separators in printf %'d
 
-# Colors: cyan for headings, dim for units and notes, and green, yellow or red
-# for what is left. Only on a terminal, and not when NO_COLOR is set.
+# Colors: cyan for headings, dim for units and notes, green, yellow or red for
+# what is left, and magenta for the tip. Only on a terminal, and not when
+# NO_COLOR is set.
 if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
     bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m'
-    head=$'\e[1;36m' off=$'\e[0m'
+    head=$'\e[1;36m' tipl=$'\e[1;35m' tipc=$'\e[35m' off=$'\e[0m'
 else
-    bold= dim= red= green= yellow= head= off=
+    bold= dim= red= green= yellow= head= tipl= tipc= off=
 fi
 
 usage() { sed -n '/^# Usage:/,/^#$/s/^# \{0,1\}//p' "$0"; }
@@ -347,5 +348,5 @@ if [[ -n $too_big$cpu_held$quota_held$qos_held ]]; then
 elif [[ -t 1 ]]; then
     n=$(tips | awk -v RS= 'END {print NR}')
     echo
-    tips | awk -v RS= -v k=$(( RANDOM % n + 1 )) 'NR == k' | sed "1s/^/${head}Tip:$off /; 2,\$s/^/     /"
+    tips | awk -v RS= -v k=$(( RANDOM % n + 1 )) 'NR == k' | sed "1s/^/${tipl}Tip:$off$tipc /; 2,\$s/^/     $tipc/; s/\$/$off/"
 fi
