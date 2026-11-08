@@ -141,6 +141,11 @@ Memory is optional: without --mem a job gets the partition's default
 per core, so it grows with the cores (hamsi: 3400 MB per core).
 Limits per partition:  scontrol show partition NAME
 
+Need more memory than one node has (hamsi 192 GB, orfoz 256 GB,
+barbun 384 GB)? The smp partition is one node with 224 cores and
+nearly 4 TB of memory, open to every user for jobs that need it:
+sbatch -p smp -N 1 -n 1 --mem=500G --time=1-00:00:00 job.slurm
+
 --gres=gpu:N asks for N GPUs on each node, so all N must be free on
 the same node. akya-cuda nodes have 4 GPUs, barbun-cuda nodes 2.
 
