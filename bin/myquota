@@ -11,10 +11,20 @@
 #   myquota ACCOUNT    report for another account you belong to
 #   myquota --tips     list every tip
 #
-# The tip is shown only when the output goes to a terminal. When one of your
-# waiting jobs is held by an account limit, the report explains that instead.
+# The tip and the colors appear only when the output goes to a terminal; set
+# NO_COLOR=1 to turn the colors off. When one of your waiting jobs is held by
+# an account limit, the report explains that instead of the tip.
 
 export LC_ALL=en_US.UTF-8       # thousands separators in printf %'d
+
+# Colors: cyan for headings, dim for units and notes, and green, yellow or red
+# for what is left. Only on a terminal, and not when NO_COLOR is set.
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+    bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m'
+    head=$'\e[1;36m' off=$'\e[0m'
+else
+    bold= dim= red= green= yellow= head= off=
+fi
 
 usage() { sed -n '/^# Usage:/,/^#$/s/^# \{0,1\}//p' "$0"; }
 
@@ -178,15 +188,28 @@ used_min=$(cpu_of "$used_raw"); used_min=${used_min:-0}
 run_min=$(cpu_of "$run_raw");   run_min=${run_min:-0}
 cores_now=$(squeue -h -u "$USER" -A "$acct" -t R -o %C | awk '{s += $1} END {print s + 0}')
 
-# One report line: label, value, then the unit and any note. Every section uses
-# the same "quota / quota used / quota left" pattern.
-line() { printf "  %-24s %14s%s\n" "$1" "$2" "${3:+  $3}"; }
-# A list item in sentences, wrapped and indented under the section.
-bullet() { fold -s -w 72 <<<"$1" | sed 's/ *$//; 1s/^/  - /; 2,$s/^/    /'; }
+# One report line: label, value, then the unit and any note, and optionally a
+# color for the value. Every section uses the same "quota / quota used / quota
+# left" pattern.
+line() { printf "  %-24s %s%14s%s%s\n" "$1" "$4" "$2" "${4:+$off}" "${3:+  $dim$3$off}"; }
+# The color for an amount left of a quota: red below 5 %, yellow below 20 %.
+level() {
+    if (( $1 * 20 < $2 )); then echo "$red"
+    elif (( $1 * 5 < $2 )); then echo "$yellow"
+    else echo "$green"
+    fi
+}
+heading() { echo; echo "$head$1$off"; }
+note() { echo "  $dim$1$off"; }
+# A list item in sentences, wrapped and indented under the section. It starts
+# with a label (shown in the given color), then the text.
+bullet() {
+    fold -s -w 72 <<<"$2 $3" | sed 's/ *$//; 1s/^/  - /; 2,$s/^/    /' |
+        sed "1s/^  - $2/  - $1$2$off/"
+}
 
-echo "TRUBA quota for $USER (Slurm account: $acct)"
-echo
-echo "Core-hours"
+echo "${bold}TRUBA quota for $USER$off (Slurm account: $acct)"
+heading "Core-hours"
 # Round each figure to whole hours so that used + booked + left = quota.
 used_h=$(( (used_min + 30) / 60 )) run_h=$(( (run_min + 30) / 60 ))
 if [[ -n $cpumin_limit ]]; then
@@ -194,24 +217,26 @@ if [[ -n $cpumin_limit ]]; then
     line "Core-hour quota" "$(num $quota_h)" "core-hours"
     line "Core-hour quota used" "$(num $used_h)" "core-hours"
     line "Booked by running jobs" "$(num $run_h)" "core-hours"
-    line "Core-hour quota left" "$(num $(( quota_h - used_h - run_h )))" "core-hours"
+    left=$(( quota_h - used_h - run_h ))
+    line "Core-hour quota left" "$(num $left)" "core-hours" "$(level $left $quota_h)"
 else
     line "Core-hour quota" "no limit"
     line "Core-hour quota used" "$(num $used_h)" "core-hours"
     line "Booked by running jobs" "$(num $run_h)" "core-hours"
 fi
 if [[ $acct != "$USER" ]]; then
-    echo "  (Used = your own usage. Others in account $acct also count against the quota.)"
+    note "(Used = your own usage. Others in account $acct also count against the quota.)"
 fi
 
-echo
-echo "Cores at the same time"
+heading "Cores at the same time"
 if [[ -n $cores_limit ]]; then
     line "Core quota" "$(num "$cores_limit")" "cores"
     line "Core quota used" "$(num "$cores_now")" "cores"
-    line "Core quota left" "$(num $(( cores_limit > cores_now ? cores_limit - cores_now : 0 )))" "cores"
+    # All cores in use is normal, not an error: new jobs wait (yellow).
+    left=$(( cores_limit > cores_now ? cores_limit - cores_now : 0 ))
+    line "Core quota left" "$(num $left)" "cores" "$( (( left > 0 )) && echo "$green" || echo "$yellow")"
     # sbatch accepts such a job without a warning; it then waits forever.
-    echo "  (A single job that asks for more cores than this never starts.)"
+    note "(A single job that asks for more cores than this never starts.)"
 else
     line "Core quota" "no limit"
     line "Core quota used" "$(num "$cores_now")" "cores"
@@ -224,8 +249,7 @@ fi
 qosinfo=$(sacctmgr -nP show qos format=name,priority,maxjobspu,maxsubmitpu,flags)
 qos_field() { awk -F'|' -v q="$1" -v f="$2" '$1 == q {print $f}' <<<"$qosinfo"; }
 
-echo
-echo "QOS and job limits"
+heading "QOS and job limits"
 if [[ $qos_list == *,* ]]; then
     line "QOS you may use" "${qos_list//,/, }" "default ${qos_default:-normal}; choose with sbatch --qos=NAME"
 else
@@ -274,21 +298,23 @@ kb() {   # KiB -> 1.95T
 # left for one Lustre limit. The hard limit is the quota; a lower soft limit
 # (going over it starts a grace period) is shown next to it.
 quota_lines() {
-    local name=$1 used=${2:-0} soft=${3:-0} hard=${4:-0} fmt=$5 unit=$6 limit note
+    local name=$1 used=${2:-0} soft=${3:-0} hard=${4:-0} fmt=$5 unit=$6 limit note over left
     limit=$hard; (( limit > 0 )) || limit=$soft
     if (( limit > 0 )); then
         (( soft > 0 && soft < limit )) && note="(soft limit $($fmt "$soft"))"
+        # Over the soft limit: a grace period has started (yellow).
+        (( soft > 0 && soft < limit && used > soft )) && over=$yellow
+        left=$(( limit > used ? limit - used : 0 ))
         line "$name quota" "$($fmt "$limit")" "$unit${unit:+${note:+ }}$note"
-        line "$name quota used" "$($fmt "$used")" "$unit"
-        line "$name quota left" "$($fmt $(( limit > used ? limit - used : 0 )))" "$unit"
+        line "$name quota used" "$($fmt "$used")" "$unit" "$over"
+        line "$name quota left" "$($fmt $left)" "$unit" "$(level $left $limit)"
     else
         line "$name quota" "no limit"
         line "$name quota used" "$($fmt "$used")" "$unit"
     fi
 }
 
-echo
-echo "Disk ($fs, quota on $owner)"
+heading "Disk ($fs, quota on $owner)"
 quota_lines "Disk" "$used" "$soft" "$hard" kb
 quota_lines "File" "$files" "$fsoft" "$fhard" num "files"
 
@@ -313,14 +339,13 @@ quota_held=$(jobs_where '$3 == "AssocGrpCPUMinutesLimit"')
 qos_held=$(jobs_where '$3 ~ /^QOSMaxJobsPerUser/')
 
 if [[ -n $too_big$cpu_held$quota_held$qos_held ]]; then
-    echo
-    echo "Waiting jobs"
-    [[ -n $too_big ]] && bullet "Will never start ($too_big): the request is larger than the $(num "$cores_limit") cores your account may use at once. Cancel with scancel and submit with fewer cores."
-    [[ -n $cpu_held ]] && bullet "AssocGrpCpuLimit ($cpu_held): running jobs in account $acct already use the cores it may use at once. Waiting until enough of them end."
-    [[ -n $quota_held ]] && bullet "AssocGrpCPUMinutesLimit ($quota_held): the core-hour quota of account $acct is used up. Waiting until it is raised; see myquota --tips."
-    [[ -n $qos_held ]] && bullet "QOSMaxJobsPerUserLimit ($qos_held): you already run as many jobs as your QOS or partition allows. Waiting until some of them end."
+    heading "Waiting jobs"
+    [[ -n $too_big ]] && bullet "$bold$red" "Will never start" "($too_big): the request is larger than the $(num "$cores_limit") cores your account may use at once. Cancel with scancel and submit with fewer cores."
+    [[ -n $cpu_held ]] && bullet "$bold$yellow" "AssocGrpCpuLimit" "($cpu_held): running jobs in account $acct already use the cores it may use at once. Waiting until enough of them end."
+    [[ -n $quota_held ]] && bullet "$bold$red" "AssocGrpCPUMinutesLimit" "($quota_held): the core-hour quota of account $acct is used up. Waiting until it is raised; see myquota --tips."
+    [[ -n $qos_held ]] && bullet "$bold$yellow" "QOSMaxJobsPerUserLimit" "($qos_held): you already run as many jobs as your QOS or partition allows. Waiting until some of them end."
 elif [[ -t 1 ]]; then
     n=$(tips | awk -v RS= 'END {print NR}')
     echo
-    tips | awk -v RS= -v k=$(( RANDOM % n + 1 )) 'NR == k' | sed '1s/^/Tip: /; 2,$s/^/     /'
+    tips | awk -v RS= -v k=$(( RANDOM % n + 1 )) 'NR == k' | sed "1s/^/${head}Tip:$off /; 2,\$s/^/     /"
 fi
