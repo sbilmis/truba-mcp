@@ -73,6 +73,14 @@ Files in /arf/scratch are deleted after 30 days at most, and nothing
 on /arf is backed up. Copy the results you keep to your own computer
 or your institution's storage.
 
+Copying large data to or from TRUBA? Use arf-ui4 (172.16.6.14) or
+arf-ui5 (172.16.6.15) and rsync, which resumes where it stopped:
+rsync -avP DATA/ USERNAME@172.16.6.14:/arf/scratch/USERNAME/DATA/
+
+A long copy or download on a login node stops when your connection
+drops, unless it runs in tmux:  tmux new -s copy  (Ctrl-b d leaves
+it running). Back on the same login node:  tmux attach -t copy
+
 sbatch runs jobs only from under /arf/scratch. Keep your scripts in
 home and submit with ssub, which copies the folder to scratch first:
 https://sbilmis.org/tutorials/run-jobs-from-scratch.html
@@ -80,6 +88,20 @@ https://sbilmis.org/tutorials/run-jobs-from-scratch.html
 Don't compile or run programs, Jupyter or MATLAB on the login nodes:
 that is why accounts get suspended. Get a compute node instead:
 srun -p debug -N 1 -n 1 --time=00:30:00 --pty bash -i
+
+There are five login nodes, arf-ui1 to arf-ui5 (172.16.6.11 to
+172.16.6.15), with the same home and scratch on all of them. If one
+is slow or doesn't answer, log in to another:  ssh USERNAME@172.16.6.12
+
+kolyoz-cuda and palamut-cuda (H100, H200, A100 GPUs) don't appear on
+arf-ui1 to arf-ui5: they are a separate cluster, ARF-ACC, used from
+cuda-ui (172.16.6.16) by projects that have access to it.
+
+Prefer a browser? Open OnDemand at https://172.16.6.20 has a file
+manager, a terminal and your jobs (with the VPN connected).
+
+Need a program? Check the installed modules before building your own:
+module avail 2>&1 | grep -i NAME   then   module load NAME
 
 The longest walltime is 3 days (debug: 4 hours), and it is not
 extended. Write checkpoints and chain jobs that continue from them:
@@ -100,8 +122,7 @@ with tar. Conda and pip installs create huge numbers of small files:
 use the modules or containers instead.
 
 TRUBA warns about jobs that use far less CPU than they reserved.
-Compare TotalCPU with Elapsed x AllocCPUS for a finished job:
-sacct -j JOBID --format=JobID,Elapsed,TotalCPU,AllocCPUS,MaxRSS
+See how well a finished job used its cores and memory:  seff JOBID
 
 Jobs failing within seconds on the same node? Find the node with
 sacct -j JOBID --format=JobID,State,NodeList, leave it out with
