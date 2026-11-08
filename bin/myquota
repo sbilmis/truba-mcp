@@ -73,8 +73,9 @@ Files in /arf/scratch are deleted after 30 days at most, and nothing
 on /arf is backed up. Copy the results you keep to your own computer
 or your institution's storage.
 
-Copying large data to or from TRUBA? Use arf-ui4 (172.16.6.14) or
-arf-ui5 (172.16.6.15) and rsync, which resumes where it stopped:
+Large downloads from the internet or copies from your computer go
+best through arf-ui4 (172.16.6.14) or arf-ui5 (172.16.6.15), which
+have no network limit. From your computer, rsync resumes if stopped:
 rsync -avP DATA/ USERNAME@172.16.6.14:/arf/scratch/USERNAME/DATA/
 
 A long copy or download on a login node stops when your connection
