@@ -124,7 +124,13 @@ def test_finished_job_efficiency_and_details():
         pytest.skip("no finished jobs in the last 90 days")
     jid = done[0]["job_id"]
     assert f"Job ID: {jid}" in ok("job_efficiency", {"job_id": jid})["result"]
-    assert "job_history" in err("job_details", {"job_id": jid})
+    # Slurm keeps a finished job in memory for at least MinJobAge (300 s on
+    # TRUBA), often longer; after that job_details points to job_history.
+    r = call("job_details", {"job_id": jid})
+    if r.is_error:
+        assert "job_history" in r.content[0].text
+    else:
+        assert r.structured_content["jobs"][0]["JobState"] == done[0]["state"]
 
 
 # --- partitions and modules ------------------------------------------------------------
