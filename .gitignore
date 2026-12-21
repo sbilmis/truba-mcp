@@ -1,3 +1,9 @@
 # Written by the tools when run inside the clone
 anticipate/results/
 anticipate/out/
+
+# Python (truba-mcp)
+.venv/
+__pycache__/
+*.egg-info/
+dist/

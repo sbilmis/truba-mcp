@@ -1,0 +1,646 @@
+"""truba-mcp: a read-only MCP server for users of the TRUBA ARF cluster.
+
+It works over SSH as the user's own account (never root) and changes nothing on
+the cluster: it reads Slurm and Lustre state, files under the user's home and
+/arf/scratch, and asks ``sbatch --test-only`` when a job would start. It also
+searches the TRUBA documentation kept on this computer.
+
+Configuration (environment variables):
+    TRUBA_HOST        SSH destination, e.g. USERNAME@172.16.6.11 or an alias
+                      from ~/.ssh/config (default 172.16.6.11, arf-ui1)
+    TRUBA_DOCS        documentation to search: files, folders or globs,
+                      separated by ":" (the myquota tips are always included)
+    TRUBA_DEFAULT_QOS QOS for check_job_script estimates when the call names
+                      none (e.g. "normal", to see what a regular user gets
+                      from an account with a special QOS)
+    TRUBA_MCP_NO_MUX  set to 1 to open a new SSH connection for every call
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+from datetime import datetime, timedelta
+from importlib import resources
+from pathlib import Path
+from typing import Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from . import rules
+from .docs import DocIndex
+from .remote import Remote, RemoteError
+
+INSTRUCTIONS = """\
+Tools for the TRUBA ARF cluster (Turkey's national HPC centre), working as the
+user's own account over SSH. They only read: nothing is submitted, cancelled or
+changed. The TRUBA VPN must be connected; if a tool says the login node cannot
+be reached, ask the user to connect it.
+
+For questions about the user's own situation (quota, why a job waits, when a
+job would start, what a partition allows now) use the live tools and prefer
+their answers over documentation, which can be out of date. Use search_docs for
+how-to questions and policies, and say when an answer comes only from the docs.
+check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
+without submitting; it does not check the account's limit on cores at the same
+time, so compare large requests with quota.
+"""
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                            idempotent_hint=True, open_world_hint=True)
+LOCAL_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                             idempotent_hint=True, open_world_hint=False)
+
+JOB_ID = re.compile(r"^\d+(_(\d+|\[[\d,\-%]+\]))?(\+\d+)?$")
+ACCOUNT = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+MODULE_QUERY = re.compile(r"^[A-Za-z0-9_.+\-/]{1,64}$")
+
+mcp = MCPServer("truba", instructions=INSTRUCTIONS, version="0.1.0")
+remote = Remote()
+
+
+# --- helpers ----------------------------------------------------------------
+
+def _myquota_path() -> Path | None:
+    bundled = resources.files("truba_mcp") / "data" / "myquota"
+    if bundled.is_file():
+        return Path(str(bundled))
+    repo = Path(__file__).resolve().parents[2] / "bin" / "myquota"
+    return repo if repo.is_file() else None
+
+
+_index: DocIndex | None = None
+
+
+def _docs() -> DocIndex:
+    global _index
+    if _index is None:
+        _index = DocIndex.build(_myquota_path(), os.environ.get("TRUBA_DOCS", ""))
+    return _index
+
+
+async def _run(script: str, *args: str, timeout: float = 60) -> tuple[str, str, int]:
+    try:
+        r = await remote.run(script, args, timeout=timeout)
+    except RemoteError as e:
+        raise ToolError(str(e)) from None
+    return r.stdout, r.stderr, r.rc
+
+
+def _fail(stderr: str, fallback: str) -> ToolError:
+    msg = stderr.strip().splitlines()
+    return ToolError(msg[-1] if msg else fallback)
+
+
+def _job_id(job_id: str) -> str:
+    job_id = job_id.strip()
+    if not JOB_ID.match(job_id):
+        raise ToolError(f"Not a Slurm job ID: {job_id!r}")
+    return job_id
+
+
+def _rows(text: str, fields: list[str]) -> list[dict[str, str]]:
+    rows = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        values = line.split("\t", len(fields) - 1)
+        values += [""] * (len(fields) - len(values))
+        rows.append({f: v.strip() for f, v in zip(fields, values)})
+    return rows
+
+
+def _keyvalues(line: str) -> dict[str, str]:
+    """Parse one line of ``scontrol show ... -o`` (Key=Value Key=Value ...)."""
+    return {k: v for k, v in re.findall(r"(\S+?)=(.*?)(?=\s+[A-Za-z][A-Za-z0-9_:/]*=|$)", line.strip())}
+
+
+def _sections(text: str) -> dict[str, str]:
+    """Split output at lines like "@@NAME"; text before the first goes under ""."""
+    out, name, buf = {}, "", []
+    for line in text.splitlines():
+        if line.startswith("@@"):
+            out[name] = "\n".join(buf)
+            name, buf = line[2:].strip(), []
+        else:
+            buf.append(line)
+    out[name] = "\n".join(buf)
+    return out
+
+
+def _human(seconds: float) -> str:
+    s = int(seconds)
+    if s < 60:
+        return "now"
+    return f"{s // 86400}d {s % 86400 // 3600:02d}h {s % 3600 // 60:02d}m"
+
+
+# Resolves a user-given path on the cluster, only inside home and scratch, and
+# never into credential files.
+RESOLVE = r"""
+USER=${USER:-$(id -un)}
+resolve() {
+    local p=$1 home scr
+    case $p in
+        "~") p=$HOME ;;
+        "~/"*) p=$HOME/${p#"~/"} ;;
+        /*) ;;
+        *) p=$HOME/$p ;;
+    esac
+    p=$(realpath -e -- "$p" 2>/dev/null) || { echo "No such file or folder: $1" >&2; return 3; }
+    home=$(realpath -e -- "$HOME")
+    scr=$(realpath -e -- "/arf/scratch/$USER" 2>/dev/null || echo "/arf/scratch/$USER")
+    case $p in
+        "$home"|"$home"/*|"$scr"|"$scr"/*) ;;
+        *) echo "Only your home and /arf/scratch/$USER can be read, not $p" >&2; return 4 ;;
+    esac
+    case /$p/ in
+        */.ssh/*|*/.gnupg/*|*/.aws/*|*/.docker/*|*/.kube/*|*/.config/gcloud/*|*/.config/gh/*|\
+        */.subversion/auth/*|*/.local/share/keyrings/*|*/.password-store/*)
+            echo "Refusing to read credentials: $p" >&2; return 5 ;;
+    esac
+    case ${p##*/} in
+        id_rsa*|id_ed25519*|id_ecdsa*|id_dsa*|*.pem|*.key|*.p12|*.pfx|*.keytab|\
+        .netrc|.pgpass|.my.cnf|.git-credentials|.vault-token|.Xauthority|.ICEauthority|\
+        .*_history|.lesshst|.viminfo)
+            echo "Refusing to read credentials or shell history: $p" >&2; return 5 ;;
+    esac
+    printf '%s' "$p"
+}
+"""
+
+READ_FILE = RESOLVE + r"""
+p=$(resolve "$1") || exit $?
+[ -f "$p" ] || { echo "Not a file: $p" >&2; exit 6; }
+echo "PATH=$p"
+echo "SIZE=$(stat -c %s -- "$p")"
+echo "MODIFIED=$(date -d "@$(stat -c %Y -- "$p")" '+%Y-%m-%d %H:%M')"
+if [ -s "$p" ] && ! head -c 8192 -- "$p" | grep -qI ''; then echo "BINARY=1"; exit 0; fi
+echo "BINARY=0"
+echo "@@CONTENT"
+if [ "$2" = tail ]; then tail -n "$3" -- "$p"; else head -n "$3" -- "$p"; fi | head -c "$4"
+"""
+
+
+async def _read_remote(path: str, mode: str, lines: int, max_bytes: int) -> dict[str, Any]:
+    out, err, rc = await _run(READ_FILE, path, mode, str(lines), str(max_bytes))
+    if rc != 0:
+        raise _fail(err, f"Could not read {path}")
+    header, _, content = out.partition("@@CONTENT\n")
+    meta = dict(l.split("=", 1) for l in header.splitlines() if "=" in l)
+    return {"path": meta.get("PATH", path), "size_bytes": int(meta.get("SIZE", 0) or 0),
+            "modified": meta.get("MODIFIED", ""), "binary": meta.get("BINARY") == "1",
+            "content": content}
+
+
+# --- tools ------------------------------------------------------------------
+
+@mcp.tool(annotations=READ_ONLY)
+async def check_connection() -> dict[str, Any]:
+    """Check that the TRUBA login node can be reached and who we are logged in as.
+
+    Call this first when other tools fail. It returns the user name, login node,
+    default Slurm account and Slurm version.
+    """
+    script = r"""
+echo "user=$(id -un)"
+echo "login_node=$(hostname)"
+echo "default_account=$(sacctmgr -nP show user "$(id -un)" format=defaultaccount 2>/dev/null)"
+echo "slurm=$(sinfo -V 2>/dev/null)"
+"""
+    out, err, rc = await _run(script, timeout=30)
+    info: dict[str, Any] = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    info["ssh_destination"] = remote.host
+    return info
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def quota(account: str | None = None) -> str:
+    """The user's TRUBA quota report (the myquota tool).
+
+    Core-hours used, booked by running jobs and left; how many cores the account
+    may use at the same time; QOS and job-count limits; disk and file quota; and
+    waiting jobs held by an account limit. Defaults to the user's default Slurm
+    account; pass another account the user belongs to.
+    """
+    path = _myquota_path()
+    if path is None:
+        raise ToolError("The myquota script is missing from this installation.")
+    args: tuple[str, ...] = ()
+    if account:
+        if not ACCOUNT.match(account):
+            raise ToolError(f"Not a Slurm account name: {account!r}")
+        args = (account,)
+    script = "export NO_COLOR=1\n" + path.read_text(encoding="utf-8")
+    out, err, rc = await _run(script, *args, timeout=90)
+    if rc != 0:
+        raise _fail(err, "myquota failed")
+    return out.strip()
+
+
+JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
+              "time_used", "time_limit", "start_time", "submit_time", "reason",
+              "node_list", "work_dir", "name"]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def my_jobs(state: Literal["all", "pending", "running"] = "all") -> dict[str, Any]:
+    """The user's jobs in the queue now (squeue), with reasons for waiting ones.
+
+    start_time of a pending job is Slurm's estimate; N/A is normal on TRUBA for
+    a job the scheduler has not reached yet (use check_job_script for an estimate).
+    """
+    flag = {"all": "", "pending": "-t PD", "running": "-t R"}[state]
+    script = ('squeue -h -u "$(id -un)" ' + flag +
+              r" -o $'%i\t%T\t%P\t%a\t%q\t%C\t%D\t%M\t%l\t%S\t%V\t%r\t%N\t%Z\t%j'")
+    out, err, rc = await _run(script)
+    if rc != 0:
+        raise _fail(err, "squeue failed")
+    jobs = _rows(out, JOB_FIELDS)
+    counts: dict[str, int] = {}
+    for j in jobs:
+        counts[j["state"]] = counts.get(j["state"], 0) + 1
+        if j["state"] == "PENDING":
+            j["reason_explained"] = rules.explain_reason(j["reason"], j["job_id"]) or ""
+    return {"count": len(jobs), "by_state": counts, "jobs": jobs}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def job_details(job_id: str, include_script: bool = False) -> dict[str, Any]:
+    """Everything Slurm knows about one job in the queue or just finished
+    (scontrol show job), optionally with its batch script.
+
+    For jobs that ended earlier, use job_history or job_efficiency.
+    """
+    jid = _job_id(job_id)
+    script = 'scontrol show job -o -d "$1"\n'
+    if include_script:
+        script += 'echo "@@SCRIPT"\nscontrol write batch_script "$1" - 2>&1\n'
+    out, err, rc = await _run(script, jid)
+    sec = _sections(out)
+    first = sec.get("", "").strip()
+    if not first:
+        if "Invalid job id" in err:
+            raise ToolError(f"Job {jid} is no longer in the queue (Slurm keeps finished jobs "
+                            "only a few minutes). Use job_history or job_efficiency for it.")
+        raise _fail(err, f"Slurm does not know job {jid}.")
+    result: dict[str, Any] = {"jobs": [_keyvalues(l) for l in first.splitlines() if l.strip()]}
+    if include_script:
+        result["batch_script"] = sec.get("SCRIPT", "")
+    return result
+
+
+PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
+                  "time_limit", "priority", "start_time", "submit_time", "reason", "name"]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def why_pending(job_id: str | None = None) -> dict[str, Any]:
+    """Explain why a job is waiting: its reason in plain words, its priority
+    components (sprio) and Slurm's start estimate. Without job_id, covers all of
+    the user's waiting jobs (up to 20).
+    """
+    if job_id:
+        ids_expr = '"$1"'
+        args: tuple[str, ...] = (_job_id(job_id),)
+    else:
+        ids_expr = '"$(squeue -h -u "$(id -un)" -t PD -o %i | head -n 20 | paste -sd, -)"'
+        args = ()
+    script = f"""ids={ids_expr}
+[ -n "$ids" ] || exit 0
+squeue -h -j "$ids" -o $'%i\\t%T\\t%P\\t%a\\t%q\\t%C\\t%D\\t%l\\t%Q\\t%S\\t%V\\t%r\\t%j'
+echo "@@SPRIO"
+sprio -l -j "$ids" 2>&1
+"""
+    out, err, rc = await _run(script, *args)
+    sec = _sections(out)
+    jobs = _rows(sec.get("", ""), PENDING_FIELDS)
+    if not jobs:
+        if job_id:
+            raise ToolError(f"Job {job_id} is not in the queue: it has finished or never "
+                            "existed. See job_history for finished jobs.")
+        return {"jobs": [], "message": "You have no waiting jobs."}
+    for j in jobs:
+        j["reason_explained"] = (rules.explain_reason(j["reason"], j["job_id"]) or
+                                 "No TRUBA-specific explanation; see the Slurm squeue "
+                                 "documentation for this reason code.")
+        if j["state"] != "PENDING":
+            j["note"] = f"This job is {j['state']}, not waiting."
+    result: dict[str, Any] = {"jobs": jobs, "priority_components": sec.get("SPRIO", "").strip()}
+    if any(j["reason"].startswith("Assoc") for j in jobs):
+        result["hint"] = ("An account limit holds at least one job: the quota tool shows the "
+                          "limits and flags jobs too large to ever start.")
+    return result
+
+
+HISTORY_FIELDS = ["job_id", "state", "partition", "account", "cpus", "submit", "start",
+                  "end", "elapsed", "time_limit", "exit_code", "node_list", "name"]
+ALL_JOB_STATES = ("PENDING,RUNNING,SUSPENDED,COMPLETED,CANCELLED,FAILED,TIMEOUT,NODE_FAIL,"
+                  "PREEMPTED,BOOT_FAIL,DEADLINE,OUT_OF_MEMORY,REQUEUED,RESIZING,REVOKED")
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def job_history(days: int = 7, max_jobs: int = 50,
+                      state: str | None = None) -> dict[str, Any]:
+    """The user's recent jobs from accounting (sacct), newest first.
+
+    state filters by Slurm state, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY, COMPLETED,
+    CANCELLED.
+    """
+    if not 1 <= days <= 90:
+        raise ToolError("days must be between 1 and 90.")
+    max_jobs = max(1, min(max_jobs, 500))
+    if state:
+        if not re.fullmatch(r"[A-Za-z_,]{1,64}", state):
+            raise ToolError(f"Not a Slurm state: {state!r}")
+        states = state.upper()
+    else:
+        states = ALL_JOB_STATES
+    # -s with an explicit -E: without -E, sacct returns nothing for -s; without
+    # -s, it leaves out jobs cancelled before they became eligible (held, --begin).
+    script = (f'sacct -u "$(id -un)" -X -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
+              f"-s {states} "
+              "-o JobID,State,Partition,Account,AllocCPUS,Submit,Start,End,Elapsed,"
+              "Timelimit,ExitCode,NodeList,JobName")
+    out, err, rc = await _run(script, str(days))
+    if rc != 0:
+        raise _fail(err, "sacct failed")
+    jobs = _rows(out, HISTORY_FIELDS)
+    jobs.sort(key=lambda j: j["submit"], reverse=True)
+    counts: dict[str, int] = {}
+    for j in jobs:
+        key = j["state"].split()[0] if j["state"] else "?"
+        counts[key] = counts.get(key, 0) + 1
+    return {"days": days, "total": len(jobs), "by_state": counts, "jobs": jobs[:max_jobs]}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def job_efficiency(job_id: str) -> str:
+    """How well a finished job used the cores and memory it reserved (seff).
+
+    TRUBA warns users whose jobs use far less CPU than they reserved.
+    """
+    jid = _job_id(job_id)
+    script = r"""if command -v seff >/dev/null 2>&1; then seff "$1"; else
+echo "seff is not installed; sacct instead:"
+sacct -j "$1" -P -o JobID,State,AllocCPUS,Elapsed,TotalCPU,ReqMem,MaxRSS; fi"""
+    out, err, rc = await _run(script, jid)
+    if rc != 0 or not out.strip():
+        raise _fail(err, f"No efficiency data for job {jid}")
+    return out.strip()
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def partitions() -> dict[str, Any]:
+    """The partitions on the login node's cluster now: availability, time limits,
+    node counts, cores allocated/idle/other/total, and limits from scontrol
+    (default memory per core, maximum time, QOS).
+    """
+    script = (r"sinfo -h -o $'%P\t%a\t%l\t%D\t%C'" + "\n" +
+              'echo "@@SCONTROL"\nscontrol show partition -o\n')
+    out, err, rc = await _run(script)
+    if rc != 0:
+        raise _fail(err, "sinfo failed")
+    sec = _sections(out)
+    details = {}
+    for line in sec.get("SCONTROL", "").splitlines():
+        kv = _keyvalues(line)
+        if "PartitionName" in kv:
+            details[kv["PartitionName"]] = kv
+    result = []
+    for row in _rows(sec.get("", ""), ["partition", "avail", "time_limit", "nodes", "cpus"]):
+        name = row["partition"].rstrip("*")
+        a, i, o, t = (row["cpus"].split("/") + ["", "", "", ""])[:4]
+        kv = details.get(name, {})
+        result.append({
+            "partition": name, "default": row["partition"].endswith("*"),
+            "available": row["avail"], "time_limit": row["time_limit"],
+            "nodes": row["nodes"],
+            "cores_allocated": a, "cores_idle": i, "cores_other": o, "cores_total": t,
+            "default_time": kv.get("DefaultTime", ""),
+            "def_mem_per_cpu_mb": kv.get("DefMemPerCPU", ""),
+            "max_mem_per_cpu_mb": kv.get("MaxMemPerCPU", ""),
+            "max_nodes_per_job": kv.get("MaxNodes", ""),
+            "qos": kv.get("QoS", ""), "state": kv.get("State", ""),
+        })
+    return {"partitions": result,
+            "note": ("Idle cores are not always free: nodes planned for a waiting "
+                     "higher-priority job (plnd), reserved (resv) or drained count "
+                     "differently. kolyoz-cuda and palamut-cuda are on ARF-ACC "
+                     "(cuda-ui) and do not appear from arf-ui1 to arf-ui5.")}
+
+
+TEST_RE = re.compile(r"Job (\d+) to start at (\S+) using (\d+) processors on nodes (\S+) "
+                     r"in partition (\S+)")
+# Slurm sometimes answers this for a moment to a job it accepts seconds later
+# (seen for smp on 2026-12-22). It is also the answer to a job no node can hold,
+# so it is asked again only when the local rule check found nothing wrong.
+MAYBE_TRANSIENT = "Requested node configuration is not available"
+TEST_ONLY_RETRY_DELAY = 3.0
+
+
+CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and estimate when it would
+    start and end, WITHOUT submitting it (sbatch --test-only).
+
+    Give the script text, or script_path to a script on the cluster (in the
+    user's home or /arf/scratch). options overrides #SBATCH lines, e.g.
+    {"partition": "orfoz", "ntasks-per-node": "112", "time": "1-00:00:00"};
+    call repeatedly with different options to compare start times. The result's
+    qos_used says which QOS the estimate assumed ("account default" unless a
+    qos option or the server's TRUBA_DEFAULT_QOS setting chose one).
+    Allowed option names: """ + ", ".join(sorted(rules.ALLOWED_OPTIONS)) + "."
+
+
+@mcp.tool(annotations=READ_ONLY, description=CHECK_JOB_SCRIPT_DOC)
+async def check_job_script(script: str | None = None, script_path: str | None = None,
+                           options: dict[str, str] | None = None) -> dict[str, Any]:
+    if bool(script) == bool(script_path):
+        raise ToolError("Give either script or script_path, not both.")
+    opts = dict(options or {})
+    default_qos = os.environ.get("TRUBA_DEFAULT_QOS", "").strip()
+    if default_qos and "qos" not in opts:
+        opts["qos"] = default_qos
+    for k, v in opts.items():
+        if k not in rules.ALLOWED_OPTIONS:
+            raise ToolError(f"Option {k!r} is not allowed here. Allowed: "
+                            + ", ".join(sorted(rules.ALLOWED_OPTIONS)))
+        if not rules.OPTION_VALUE.match(str(v)):
+            raise ToolError(f"Unusual characters in the value of {k}: {v!r}")
+
+    workdir = ""
+    if script_path:
+        f = await _read_remote(script_path, "head", 5000, 256 * 1024)
+        if f["binary"]:
+            raise ToolError(f"{f['path']} is not a text file.")
+        script = f["content"]
+        if f["path"].startswith("/arf/scratch/"):
+            workdir = f["path"].rsplit("/", 1)[0]
+    assert script is not None
+    if len(script) > 256 * 1024:
+        raise ToolError("The script is larger than 256 KiB.")
+
+    lint = rules.check_script(script, opts)
+
+    delim = "TRUBA_MCP_" + secrets.token_hex(8)
+    flags = " ".join(f"--{k}={v}" if str(v) else f"--{k}" for k, v in opts.items())
+    # A script that sets its own --chdir is tested with it, as sbatch would
+    # submit it; otherwise give Slurm a working directory under /arf/scratch,
+    # where TRUBA requires jobs to run.
+    chdir = "" if "chdir" in lint["directives"] else '--chdir="$wd"'
+    remote_script = f"""wd=${{1:-/arf/scratch/$(id -un)}}
+date '+%Y-%m-%dT%H:%M:%S'
+echo "@@SBATCH"
+sbatch --test-only {chdir} {flags} 2>&1 <<'{delim}'
+{script}
+{delim}
+rc=$?
+echo "@@RC"
+echo "$rc"
+"""
+    # Option values passed the OPTION_VALUE check above: no quotes or spaces.
+    async def test_only() -> tuple[str, str, str]:
+        out, err, _ = await _run(remote_script, workdir)
+        sec = _sections(out)
+        return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
+
+    sbatch_out, now_s, err = await test_only()
+    m = TEST_RE.search(sbatch_out)
+    notes = list(lint["notes"])
+    if not m and not lint["problems"] and MAYBE_TRANSIENT in sbatch_out:
+        first = sbatch_out
+        await asyncio.sleep(TEST_ONLY_RETRY_DELAY)
+        sbatch_out, now_s, err = await test_only()
+        m = TEST_RE.search(sbatch_out)
+        if m:
+            notes.append(f"TRUBA first answered {first!r}; asked again a few seconds later, "
+                         f"it accepted the job. Slurm gives that answer for a moment at times; "
+                         f"it was not a rule.")
+
+    result: dict[str, Any] = {
+        "accepted": bool(m),
+        "qos_used": opts.get("qos") or lint["directives"].get("qos") or "account default",
+        "sbatch_test_only_output": sbatch_out or err.strip(),
+        "problems": lint["problems"], "warnings": lint["warnings"], "notes": notes,
+        "request": {"options": lint["directives"], "cpus_per_node": lint["cpus_per_node"],
+                    "gpus_per_node": lint["gpus_per_node"]},
+        "caveat": ("sbatch --test-only does not check how many cores the account may use at "
+                   "once: a job larger than that is accepted here but never starts (see "
+                   "quota)."),
+    }
+    if m:
+        start = m.group(2)
+        est: dict[str, Any] = {"start": start, "cpus": int(m.group(3)),
+                               "nodes": m.group(4), "partition": m.group(5)}
+        try:
+            start_dt = datetime.fromisoformat(start)
+            now_dt = datetime.fromisoformat(now_s)
+            est["wait"] = _human((start_dt - now_dt).total_seconds())
+            secs = rules.walltime_seconds(lint["directives"].get("time", ""))
+            if secs is not None:
+                est["end_at_latest"] = (start_dt + timedelta(seconds=secs)).isoformat()
+        except ValueError:
+            pass
+        est["timezone"] = "cluster local time (Europe/Istanbul)"
+        result["estimate"] = est
+    return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def find_module(name: str) -> dict[str, Any]:
+    """Search the installed environment modules (module avail) for a program,
+    e.g. "gromacs", "python", "cuda". Check here before building software.
+    """
+    if not MODULE_QUERY.match(name):
+        raise ToolError(f"Not a module name: {name!r}")
+    script = r"""if ! type module >/dev/null 2>&1; then
+    echo "The module command is not set up in a login shell here." >&2; exit 6; fi
+module -t avail 2>&1 | grep -i -- "$1" | grep -v ':$' | head -n 300
+"""
+    out, err, rc = await _run(script, name, timeout=90)
+    if rc not in (0, 1):
+        raise _fail(err, "module avail failed")
+    found: list[str] = []
+    for line in out.splitlines():
+        name = re.sub(r"\((?:@|D|L|E)\)$", "", line.strip())  # Lmod markers
+        if name and name not in found:
+            found.append(name)
+    return {"query": name, "count": len(found), "modules": found,
+            "load_with": "module load NAME" if found else ""}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_files(path: str = "~", max_entries: int = 200) -> dict[str, Any]:
+    """List a folder in the user's home or /arf/scratch/USERNAME on the cluster
+    (type d/f/l, size in bytes, modified time, name). Relative paths start at home.
+    """
+    max_entries = max(1, min(max_entries, 2000))
+    script = RESOLVE + r"""
+p=$(resolve "$1") || exit $?
+[ -d "$p" ] || { echo "Not a folder: $p" >&2; exit 6; }
+echo "PATH=$p"
+entries=$(find "$p" -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%TY-%Tm-%Td %TH:%TM\t%f\n' 2>/dev/null |
+    LC_ALL=C sort -t $'\t' -k4)
+echo "@@TOTAL"
+if [ -n "$entries" ]; then printf '%s\n' "$entries" | wc -l; else echo 0; fi
+echo "@@LIST"
+if [ -n "$entries" ]; then printf '%s\n' "$entries" | head -n "$2"; fi
+"""
+    out, err, rc = await _run(script, path, str(max_entries))
+    if rc != 0:
+        raise _fail(err, f"Could not list {path}")
+    sec = _sections(out)
+    meta = dict(l.split("=", 1) for l in sec.get("", "").splitlines() if "=" in l)
+    entries = _rows(sec.get("LIST", ""), ["type", "size_bytes", "modified", "name"])
+    total = int((sec.get("TOTAL", "0").strip() or "0"))
+    return {"path": meta.get("PATH", path), "total": total, "shown": len(entries),
+            "entries": entries}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def read_file(path: str, tail_lines: int | None = None,
+                    head_lines: int | None = None, max_bytes: int = 65536) -> dict[str, Any]:
+    """Read a text file in the user's home or /arf/scratch/USERNAME, such as a
+    job's .out or .err file or a job script. tail_lines reads the end (best for
+    logs); otherwise the start is read. Credential files are refused.
+    """
+    if tail_lines is not None and head_lines is not None:
+        raise ToolError("Give tail_lines or head_lines, not both.")
+    max_bytes = max(1, min(max_bytes, 512 * 1024))
+    if tail_lines is not None:
+        mode, lines = "tail", max(1, min(tail_lines, 100000))
+    else:
+        mode, lines = "head", max(1, min(head_lines or 100000, 100000))
+    f = await _read_remote(path, mode, lines, max_bytes)
+    if f["binary"]:
+        f["content"] = ""
+        f["note"] = "Binary file: not shown."
+    return f
+
+
+@mcp.tool(annotations=LOCAL_ONLY)
+async def search_docs(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Search the TRUBA documentation kept on this computer: the official user
+    documentation, the cluster reference notes and the myquota tips (checked on
+    TRUBA). Much of the official documentation is in Turkish: searching with
+    Turkish words too finds more. Each result shows its file and when it was last
+    updated; for current numbers (limits, quotas, queue) prefer the live tools.
+    """
+    idx = _docs()
+    hits = idx.search(query, max(1, min(max_results, 20)))
+    return {
+        "query": query, "documents_indexed": len(idx.chunks),
+        "results": [{"score": s, "source": c.source, "section": c.heading,
+                     "updated": c.updated, "text": c.text} for s, c in hits],
+    }
+
+
+def main() -> None:
+    mcp.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

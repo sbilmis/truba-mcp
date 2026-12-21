@@ -1,0 +1,27 @@
+[project]
+name = "truba-mcp"
+version = "0.1.0"
+description = "Read-only MCP server for users of the TRUBA ARF cluster: quota, jobs, partitions, job-script checks and docs search over SSH"
+readme = "MCP.md"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.4,<3"]
+
+[project.scripts]
+truba-mcp = "truba_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/truba_mcp"]
+
+# The MCP server runs the same myquota as the command-line tool: ship a copy.
+[tool.hatch.build.targets.wheel.force-include]
+"bin/myquota" = "truba_mcp/data/myquota"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
