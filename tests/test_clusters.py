@@ -311,3 +311,28 @@ def test_job_usage_takes_the_newer_of_two_jobs_with_one_id(both):
     assert any("Both clusters have a job 1724702" in n for n in r["notes"])
     assert call("job_usage", {"job_id": "1724702", "cluster": "arf"}).structured_content[
         "name"] == "old"
+
+
+def test_arf_gpu_jobs_are_known_from_their_cores(both):
+    # ARF records no GPUs; on akya-cuda each GPU comes with exactly 10 cores.
+    acct = ("7274990\t7274990\ttrain\tCOMPLETED\takya-cuda\t20\t3600\t00:20:00\t"
+            "billing=20,cpu=20,mem=180000M,node=1\t1\takya9\t/arf/scratch/tester\t"
+            "2026-12-22T09:00:00\n")
+    (both / "arf" / "sacct").write_text(sacct_stub(acct))
+    (both / "acc" / "sacct").write_text("#!/bin/sh\nexit 0\n")
+    r = call("job_usage", {"job_id": "7274990"}).structured_content
+    assert r["cluster"] == "arf" and r["gpus"] == 2 and "10 cores" in r["gpus_from"]
+    assert any("not known" in n for n in r["notes"])
+    assert any("cores come with each GPU" in n for n in r["notes"]) and r["warnings"] == []
+
+    from truba_mcp import analysis
+    row = {"cluster": "arf", "job_id": "7274990", "name": "train", "partition": "akya-cuda",
+           "state": "COMPLETED", "alloc_cpus": "20", "elapsed_s": "3600",
+           "total_cpu": "00:20:00", "timelimit_min": "120",
+           "alloc_tres": "billing=20,cpu=20,mem=180000M,node=1", "max_rss": "", "nodes": "1",
+           "start": "2026-12-22T09:00:00"}
+    job = analysis.efficiency([row])["jobs"][0]
+    assert job["gpus"] == 2 and "a GPU job" in job["advice"][0]
+    assert not any("ask for fewer" in a for a in job["advice"])
+    assert analysis.gpu_count("debug", 10, "cpu=10") == (None, False)
+    assert analysis.gpu_count("kolyoz-cuda", 16, "cpu=16,gres/gpu=1") == (1, False)

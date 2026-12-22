@@ -530,7 +530,9 @@ async def job_history(days: int = 7, max_jobs: int = 50, state: str = "",
     state filters by Slurm state, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY, COMPLETED,
     CANCELLED. cpus is what the job was given (0 if it never started);
     cpus_requested is what it asked for. gpus is the GPUs it was given: ARF-ACC
-    records them, ARF's accounting does not (empty there).
+    records them; on ARF's GPU partitions they follow from the cores (TRUBA
+    requires a fixed number of cores per GPU), elsewhere on ARF (debug) they
+    are not known.
     """
     if not 1 <= days <= 90:
         raise ToolError("days must be between 1 and 90.")
@@ -555,7 +557,9 @@ async def job_history(days: int = 7, max_jobs: int = 50, state: str = "",
         rows = []
         for j in _rows(out, HISTORY_FIELDS):
             tres = j.pop("alloc_tres")
-            rows.append({"cluster": c, **j, "gpus": analysis.tres(tres, "gres/gpu")})
+            cores = int(j["cpus"]) if j["cpus"].isdigit() else 0
+            gpus, _ = analysis.gpu_count(j["partition"], cores, tres)
+            rows.append({"cluster": c, **j, "gpus": str(gpus) if gpus else ""})
         return rows
     results, errors = await _each(cluster, one)
     jobs = [j for c in results for j in results[c]]
@@ -627,8 +631,10 @@ async def job_usage(job_id: str, cluster: AnyCluster = "auto") -> dict[str, Any]
     its cores are or were, and for a GPU job how busy each GPU is now (a quick
     nvidia-smi inside the job, srun --overlap) and was (its GPU log, when it has
     one: submit_job adds it; gpu-usage-JOBID.csv in the job's folder). With
-    warnings when cores or GPUs sit idle. TRUBA's accounting does not record
-    GPU use, so a finished GPU job without the log has only its core use.
+    warnings when cores or GPUs sit idle. Works the same on ARF (akya-cuda,
+    barbun-cuda, debug's GPU nodes) and ARF-ACC. TRUBA's accounting does not
+    record GPU use, so a finished GPU job without the log has only its core
+    use.
     cluster "auto" looks on ARF, then on ARF-ACC.
     """
     jid = _job_id(job_id)
@@ -675,8 +681,8 @@ async def efficiency_summary(days: int = 30, max_jobs: int = 30,
     and ARF-ACC: core use (CPU efficiency), core-hours used and left idle, time
     used against the time limit, peak memory, with advice per job; the jobs
     that left the most core-hours idle come first. TRUBA watches efficiency.
-    How busy the GPUs were is not recorded (ARF-ACC records how many a job
-    had), so GPU jobs are judged by their cores here; job_usage reads a GPU
+    How busy the GPUs were is not recorded, so a GPU job's low core use is not
+    held against it (its cores come with its GPUs); job_usage reads a GPU
     job's own GPU log when it has one.
     """
     script = ('sacct -u "$(id -un)" -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '

@@ -14,6 +14,8 @@ import statistics
 from datetime import datetime
 from typing import Any
 
+from . import rules
+
 # sacct -P fields, in this order (no -X: steps carry MaxRSS).
 USAGE_FIELDS = ["job_id", "job_id_raw", "name", "state", "partition", "alloc_cpus",
                 "elapsed_s", "total_cpu", "alloc_tres", "nodes", "node_list", "workdir",
@@ -68,6 +70,20 @@ def tres(text: str, key: str) -> str:
     return ""
 
 
+def gpu_count(partition: str, cores: int, alloc_tres: str) -> tuple[int | None, bool]:
+    """GPUs a job was given, and whether that is worked out rather than recorded.
+    ARF-ACC records them (gres/gpu). ARF does not, but on its GPU partitions
+    TRUBA requires a fixed number of cores per GPU, so the cores tell (unless
+    extra memory raised them). None: not a GPU partition, or not known."""
+    recorded = tres(alloc_tres, "gres/gpu")
+    if recorded.isdigit():
+        return int(recorded), False
+    per = rules.CPUS_PER_GPU.get(partition)
+    if per and cores >= per:
+        return cores // per, True
+    return None, False
+
+
 def _when(text: str) -> datetime | None:
     try:
         return datetime.fromisoformat(text)
@@ -92,8 +108,9 @@ def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
             elapsed = int(r["elapsed_s"])
             if cores == 0 or elapsed == 0:
                 continue
+            gpus, _ = gpu_count(r["partition"], cores, r["alloc_tres"])
             jobs[key] = {"cluster": r.get("cluster", ""), "job_id": base,
-                         "gpus": tres(r["alloc_tres"], "gres/gpu"),
+                         "gpus": gpus,
                          "name": r["name"], "partition": r["partition"],
                           "state": r["state"].split()[0], "cores": cores,
                           "elapsed_s": elapsed, "cpu_s": cpu_seconds(r["total_cpu"]),
@@ -124,8 +141,14 @@ def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
             notes.append("ran out of memory: memory comes with cores, so ask for more cores "
                          "(or use smp)")
         if not interactive(j["name"]) and cpu_eff < LOW_CPU and j["elapsed_s"] >= 600:
-            notes.append(f"its {j['cores']} cores were busy {cpu_eff:.0%} of the time: ask "
-                         "for fewer, or run several tasks at once (job array, GREASY)")
+            if j["gpus"]:
+                notes.append(f"a GPU job: its {j['cores']} cores come with its GPU(s), so "
+                             f"their low use ({cpu_eff:.0%}) is expected. How busy the GPUs "
+                             f"were is not recorded: job_usage {j['job_id']} shows it if the "
+                             "job logged GPU use")
+            else:
+                notes.append(f"its {j['cores']} cores were busy {cpu_eff:.0%} of the time: "
+                             "ask for fewer, or run several tasks at once (job array, GREASY)")
         if (j["limit_s"] and j["state"] == "COMPLETED" and j["limit_s"] > HOUR
                 and j["elapsed_s"] < SHORT_USE * j["limit_s"]):
             notes.append(f"used {j['elapsed_s'] / j['limit_s']:.0%} of its time limit: a "
@@ -143,7 +166,7 @@ def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
         if j["cluster"]:
             row = {"cluster": j["cluster"], **row}
         if j["gpus"]:
-            row["gpus"] = int(j["gpus"]) if j["gpus"].isdigit() else j["gpus"]
+            row["gpus"] = j["gpus"]
         out.append(row)
     out.sort(key=lambda x: (-(1 - x["cpu_efficiency"]) * x["core_hours"], x["job_id"]))
     total = sum(x["core_hours"] for x in out)
@@ -243,14 +266,19 @@ def usage(acct: list[dict[str, str]], squeue: str, sstat: str, gpu_now: str,
         out["note"] = "The job has not started; nothing to measure yet."
         return out
 
-    # GPUs given: ARF-ACC records them; on ARF, squeue shows them while queued.
+    # GPUs given: ARF-ACC records them; on ARF, squeue shows them while the job
+    # is queued, and after that its cores tell (fixed cores per GPU).
     nodes = int(job["nodes"] or 1)
-    gpus = tres(job["alloc_tres"], "gres/gpu")
+    gpus, worked_out = gpu_count(job["partition"], out["cores"], job["alloc_tres"])
     m = re.search(r"gpu(?::[\w]+)?:(\d+)", per_node)
-    if gpus.isdigit():
-        out["gpus"] = int(gpus)
-    elif m:
+    if m:
         out["gpus"] = int(m.group(1)) * int(nodes_now or nodes)
+    elif gpus:
+        out["gpus"] = gpus
+        if worked_out:
+            out["gpus_from"] = (f"its cores: {job['partition']} gives each GPU "
+                                f"{rules.CPUS_PER_GPU[job['partition']]} cores (ARF's "
+                                "accounting does not record GPUs)")
 
     # Cores: CPU time over cores x elapsed. A running job's steps report through
     # sstat; finished steps through sacct.

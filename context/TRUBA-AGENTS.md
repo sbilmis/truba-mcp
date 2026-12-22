@@ -225,6 +225,9 @@ their job leaves a GPU idle. Check before and after:
 - After the job ends, job_usage, efficiency_summary and `seff` show core use
   from accounting. TRUBA's accounting does not record GPU use: ARF does not
   record GPUs at all, and ARF-ACC records how many, not how busy (checked).
+  On ARF's GPU partitions the tools work out the GPUs from the cores (10 per
+  GPU on akya-cuda, 20 on barbun-cuda), so a GPU job's low core use is not
+  counted against it.
   The lines below log it. Put them after the #SBATCH lines. They write
   `gpu-usage-JOBID.csv` in the job's folder every 30 s, and print a summary
   at the end of the job's output; job_usage reads that file. submit_job adds
