@@ -23,6 +23,12 @@
           "format": "string"
         },
         {
+          "name": "TRUBA_ACC_HOST",
+          "description": "SSH destination of the ARF-ACC (kolyoz-cuda) login node: USERNAME@172.16.6.16; not set: ARF only",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
           "name": "TRUBA_DEFAULT_QOS",
           "description": "QOS for start estimates when a script names none, e.g. normal",
           "isRequired": false,

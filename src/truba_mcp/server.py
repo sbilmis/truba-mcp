@@ -67,6 +67,11 @@ check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
 without submitting; it does not check the account's limit on cores at the same
 time, so compare large requests with quota.
 
+Reserved cores and GPUs are charged whether the program uses them or not.
+Show the user check_job_script's resource_use hints before a job is
+submitted. After a job starts, and after it ends, job_usage says whether its
+cores and GPUs are or were busy; tell the user when they sat idle.
+
 If submit_job and cancel_job are present, the user turned them on. Submit only
 a job the user asked for, after showing the script and check_job_script's
 result; set acknowledge_warnings only when the user agreed to the warnings.
@@ -587,6 +592,76 @@ sacct -j "$1" -P -o JobID,State,AllocCPUS,Elapsed,TotalCPU,ReqMem,MaxRSS; fi"""
     raise _fail(err, f"No efficiency data for job {jid}")
 
 
+JOB_USAGE = r"""id=$1
+echo "@@ACCT"
+sacct -j "$id" -n -P --delimiter=$'\t' -o JobID,JobIDRaw,JobName,State,Partition,AllocCPUS,ElapsedRaw,TotalCPU,AllocTRES,NNodes,NodeList,WorkDir,Start 2>&1
+raw=$(sacct -j "$id" -X -n -P -o JobIDRaw 2>/dev/null | head -1)
+wd=$(sacct -j "$id" -X -n -P -o WorkDir 2>/dev/null | head -1)
+[ -n "$raw" ] || exit 0
+echo "@@SQUEUE"
+q=$(squeue -h -j "$raw" -o '%T|%b|%D' 2>/dev/null); echo "$q"
+if [ "${q%%|*}" = RUNNING ]; then
+  echo "@@SSTAT"
+  sstat -a -j "$raw" -n -P --delimiter=$'\t' -o JobID,TRESUsageInTot 2>/dev/null
+  case "$q" in *gpu*)
+    echo "@@GPUNOW"
+    n=${q##*|}
+    timeout 60 srun --jobid="$raw" --overlap -N "$n" --ntasks-per-node=1 -t 1 sh -c \
+      'h=$(hostname -s); nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits | sed "s/^/$h, /"' 2>&1 | head -64 ;;
+  esac
+fi
+f="$wd/gpu-usage-$raw.csv"
+if [ -n "$wd" ] && [ -r "$f" ]; then
+  echo "@@GPULOG"; echo "$f"
+  awk -F', *' '$3 ~ /^[0-9]+$/ { if (!($2 in n)) o[++k] = $2; n[$2]++; s[$2] += $3
+      if ($4 > m[$2]) m[$2] = $4; t[$2] = $5; if (!first) first = $1; last = $1; if ($3 < 5) idle[$2]++ }
+    END { if (k) print first "\t" last
+          for (i = 1; i <= k; i++) { g = o[i]; printf "%s\t%d\t%.1f\t%d\t%d\t%d\n", g, n[g], s[g] / n[g], m[g], t[g], idle[g] } }' "$f"
+fi
+"""
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def job_usage(job_id: str, cluster: AnyCluster = "auto") -> dict[str, Any]:
+    """Is a job using what it reserved? For a running or finished job: how busy
+    its cores are or were, and for a GPU job how busy each GPU is now (a quick
+    nvidia-smi inside the job, srun --overlap) and was (its GPU log, when it has
+    one: submit_job adds it; gpu-usage-JOBID.csv in the job's folder). With
+    warnings when cores or GPUs sit idle. TRUBA's accounting does not record
+    GPU use, so a finished GPU job without the log has only its core use.
+    cluster "auto" looks on ARF, then on ARF-ACC.
+    """
+    jid = _job_id(job_id)
+    if not re.fullmatch(r"\d+(_\d+)?", jid):
+        raise ToolError(f"One job, such as 1234567 or 1234567_3; got {jid!r}.")
+    targets = _targets(cluster)
+    # Both clusters are asked: their job IDs overlap (ARF-ACC's are numbers ARF
+    # used years ago), and sacct -j looks through all of the user's history.
+    runs = await asyncio.gather(*(_run(JOB_USAGE, jid, timeout=90, cluster=c)
+                                  for c in targets))
+    found = []
+    for c, (out, err, _) in zip(targets, runs):
+        sec = _sections(out)
+        acct = [r for r in _rows(sec.get("ACCT", ""), analysis.USAGE_FIELDS)
+                if r["job_id"][:1].isdigit()]
+        if acct:
+            found.append((c, sec, acct))
+    if not found:
+        where = " or ".join(CLUSTER_NAMES[c] for c in targets)
+        raise _fail(runs[-1][1], f"No job {jid} of yours on {where}")
+    # A job that has not started is the current one; otherwise the newest.
+    c, sec, acct = max(found, key=lambda f: (f[2][0]["start"] in ("", "None", "Unknown"),
+                                             f[2][0]["start"]))
+    log_file, _, log_rows = sec.get("GPULOG", "").partition("\n")
+    result = analysis.usage(acct, sec.get("SQUEUE", "").strip(), sec.get("SSTAT", ""),
+                            sec.get("GPUNOW", ""), log_rows, log_file.strip())
+    if len(found) > 1:
+        result.setdefault("notes", []).append(
+            f"Both clusters have a job {jid} of yours; this is the newer one, on "
+            f"{CLUSTER_NAMES[c]}. Give cluster to see the other.")
+    return {"cluster": c, **result}
+
+
 def _days(days: int) -> str:
     if not 1 <= days <= 90:
         raise ToolError("days must be between 1 and 90.")
@@ -601,7 +676,8 @@ async def efficiency_summary(days: int = 30, max_jobs: int = 30,
     used against the time limit, peak memory, with advice per job; the jobs
     that left the most core-hours idle come first. TRUBA watches efficiency.
     How busy the GPUs were is not recorded (ARF-ACC records how many a job
-    had), so GPU jobs are judged by their cores.
+    had), so GPU jobs are judged by their cores here; job_usage reads a GPU
+    job's own GPU log when it has one.
     """
     script = ('sacct -u "$(id -un)" -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
               "-s CD,F,TO,OOM,CA,NF,PR "
@@ -765,6 +841,10 @@ async def _check(script: str, opts: dict[str, str], workdir: str,
     lint = rules.check_script(script, opts, "arf" if cluster == "auto" else cluster)
     on = lint["cluster"]
     _remote(on)
+    # A GPU script that shows no GPU use itself: look into the programs it runs.
+    files = (rules.program_files(script)
+             if any(h.startswith(rules.NO_GPU_SIGN) for h in lint["resource_use"]) else [])
+    programs_dir = lint["directives"].get("chdir", "") or workdir
 
     delim = "TRUBA_MCP_" + secrets.token_hex(8)
     flags = " ".join(f"--{k}={v}" if str(v) else f"--{k}" for k, v in opts.items())
@@ -772,7 +852,7 @@ async def _check(script: str, opts: dict[str, str], workdir: str,
     # submit it; otherwise give Slurm a working directory under /arf/scratch,
     # where TRUBA requires jobs to run.
     chdir = "" if "chdir" in lint["directives"] else '--chdir="$wd"'
-    remote_script = f"""wd=$1
+    remote_script = f"""wd=$1; pd=$2; shift 2
 [ -n "$wd" ] && [ -d "$wd" ] || wd=/arf/scratch/$(id -un)
 date '+%Y-%m-%dT%H:%M:%S'
 echo "@@SBATCH"
@@ -782,16 +862,27 @@ sbatch --test-only {chdir} {flags} 2>&1 <<'{delim}'
 rc=$?
 echo "@@RC"
 echo "$rc"
+echo "@@PROGRAMS"
+if [ $# -gt 0 ] && cd "${{pd:-$HOME}}" 2>/dev/null; then
+  cat -- "$@" 2>/dev/null | head -c 2000000 | grep -aohiE -e '{rules.GPU_SIGNS_ERE}' | tr 'A-Z' 'a-z' | sort -u | head -20
+fi
 """
     # Option values passed the OPTION_VALUE check above: no quotes or spaces.
     async def test_only() -> tuple[str, str, str]:
-        out, err, _ = await _run(remote_script, workdir, cluster=on)
+        out, err, _ = await _run(remote_script, workdir, programs_dir, *files, cluster=on)
         sec = _sections(out)
+        found.extend(w for w in sec.get("PROGRAMS", "").split() if w not in found)
         return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
 
+    found: list[str] = []
     sbatch_out, now_s, err = await test_only()
+    if found:
+        lint = rules.check_script(script, opts, on, program_text=" ".join(found))
     m = TEST_RE.search(sbatch_out)
     notes = list(lint["notes"])
+    if found:
+        notes.append(f"The programs it runs ({', '.join(files)}) mention "
+                     f"{', '.join(found[:6])}: taken as GPU use.")
     if not m and not lint["problems"] and MAYBE_TRANSIENT in sbatch_out:
         first = sbatch_out
         await asyncio.sleep(TEST_ONLY_RETRY_DELAY)
@@ -810,7 +901,8 @@ echo "$rc"
         "accepted": bool(m),
         "qos_used": opts.get("qos") or lint["directives"].get("qos") or "account default",
         "sbatch_test_only_output": sbatch_out or err.strip(),
-        "problems": lint["problems"], "warnings": lint["warnings"], "notes": notes,
+        "problems": lint["problems"], "warnings": lint["warnings"],
+        "resource_use": lint["resource_use"], "notes": notes,
         "request": {"options": lint["directives"], "cpus_per_node": lint["cpus_per_node"],
                     "cpus_per_node_after_memory": lint["cpus_per_node_after_memory"],
                     "gpus_per_node": lint["gpus_per_node"]},
@@ -952,7 +1044,8 @@ def agents_md() -> str:
 @mcp.tool(annotations=LOCAL_ONLY)
 async def truba_guide(section: Literal["all", "how-to-work", "where", "partitions",
                                        "job-scripts", "gpu", "memory", "interactive",
-                                       "arf-acc", "after-submitting", "files", "policies",
+                                       "arf-acc", "after-submitting",
+                                       "using-what-you-reserve", "files", "policies",
                                        "mcp-tools"] = "all") -> dict[str, Any]:
     """TRUBA's rules for job scripts and good practice, written for agents:
     partitions of ARF and ARF-ACC (kolyoz-cuda) and the cores per node each
@@ -1045,9 +1138,14 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     given. workdir: a folder under /arf/scratch/USERNAME (created if missing);
     for script text the default is /arf/scratch/USERNAME/truba-mcp-jobs/DATE.
     acknowledge_warnings: set true only after showing the user the check's
-    warnings and the user agreed to submit anyway. The job goes to the cluster
-    of its partition (kolyoz-cuda: ARF-ACC); cluster matters only for a script
-    without --partition ("auto": ARF).
+    warnings and resource_use hints (signs the job would leave reserved cores or
+    GPUs idle) and the user agreed to submit anyway. The job goes to the
+    cluster of its partition (kolyoz-cuda: ARF-ACC); cluster matters only for
+    a script without --partition ("auto": ARF). A GPU job gets a few lines
+    after its #SBATCH lines that log GPU use every 30 s (gpu-usage-JOBID.csv
+    in its folder) and print a summary to its output at the end; job_usage
+    reads that log. Setting submit.log_gpu_use = false leaves scripts as they
+    are.
     """
     global _session_submits
     lim = _limits()
@@ -1077,17 +1175,23 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     if check["problems"] or not check["accepted"]:
         return {"submitted": False, "reason": "The check refused the job; nothing was "
                 "submitted. Fix the problems and check again.", "check": check}
-    if check["warnings"] and not acknowledge_warnings:
-        return {"submitted": False, "reason": "The check has warnings; nothing was "
-                "submitted. Show them to the user; submit again with "
-                "acknowledge_warnings=true only if the user agrees.", "check": check}
+    # Limits first: no point asking the user about hints for a job refused anyway.
     reasons, request = submit.over_limits(lim, check, _session_submits)
     if reasons:
         return {"submitted": False, "reason": "Larger than the user's limits for this tool; "
                 "nothing was submitted. The user can change the limits in "
                 f"{submit.config_path()} (see submit_limits).",
                 "over_limits": reasons, "request": request}
+    if (check["warnings"] or check["resource_use"]) and not acknowledge_warnings:
+        return {"submitted": False, "reason": "The check has warnings or resource_use hints "
+                "(the job may leave what it reserves idle); nothing was submitted. Show them "
+                "to the user; submit again with acknowledge_warnings=true only if the user "
+                "agrees.", "check": check}
 
+    # (A script_path's text is sent to sbatch on stdin too: the file stays as it is.)
+    gpu_log = bool(check["request"]["gpus_per_node"]) and lim.log_gpu_use
+    if gpu_log:
+        script = rules.add_gpu_log(script)
     file = "" if path else f"truba-mcp-{stamp}.sh"
     flags = [f"--qos={opts['qos']}"] if "qos" in opts else []
     if path and "job-name" not in directives:
@@ -1107,7 +1211,8 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
              "workdir": sec.get("WD", workdir),
              "script_file": sec.get("FILE") or path,
              "script_sha256": hashlib.sha256(script.encode()).hexdigest(),
-             "request": request, "warnings_acknowledged": check["warnings"]}
+             "request": request,
+             "warnings_acknowledged": check["warnings"] + check["resource_use"]}
     if sec.get("RC") != "0" or not m:
         submit.write_log({"action": "submit-failed", **entry,
                           "sbatch": sec.get("OUT", "") or err.strip()})
@@ -1115,13 +1220,18 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     _session_submits += request["jobs"]
     job_id = m.group(1)
     submit.write_log({"action": "submit", "job_id": job_id, **entry})
-    return {"submitted": True, "cluster": on, "job_id": job_id, "workdir": entry["workdir"],
-            "script_file": entry["script_file"], "request": request,
-            "estimate": check.get("estimate"),
-            "warnings_acknowledged": check["warnings"],
-            "next": f"my_jobs or job_details {job_id} to follow it; cancel_job {job_id} "
-                    "to stop it.",
-            "log": str(submit.log_path())}
+    result = {"submitted": True, "cluster": on, "job_id": job_id,
+              "workdir": entry["workdir"], "script_file": entry["script_file"],
+              "request": request, "estimate": check.get("estimate"),
+              "warnings_acknowledged": entry["warnings_acknowledged"],
+              "next": f"my_jobs or job_details {job_id} to follow it; job_usage {job_id} to "
+                      f"see whether it uses what it reserved; cancel_job {job_id} to stop it.",
+              "log": str(submit.log_path())}
+    if gpu_log:
+        result["gpu_use_log"] = (f"{entry['workdir']}/gpu-usage-{job_id}.csv: GPU use every "
+                                 "30 s (lines added after the #SBATCH lines; the summary is "
+                                 "printed at the end of the job's output)")
+    return result
 
 
 async def cancel_job(job_id: str, cluster: AnyCluster = "auto") -> dict[str, Any]:

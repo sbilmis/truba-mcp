@@ -246,8 +246,134 @@ def cores_after_memory(opts: dict[str, str], partition: str | None,
     return None
 
 
+# Signs in a job script's commands that it uses GPUs, starts several GPU
+# processes, or starts its tasks. Heuristics: they only lead to hints.
+GPU_SIGNS = re.compile(
+    r"--nv\b|cuda|nvhpc|nvidia|gpu|torch|tensorflow|keras|\bjax\b|cupy|rapids|vllm|"
+    r"deepspeed|accelerate|lightning|transformers|pmemd|\bgmx|gromacs|alphafold|"
+    r"colabfold|\bnemo\b|namd|lammps|\blmp\b|vasp|amber|\bopenmm|cryosparc|relion|"
+    r"gpu-usage-", re.I)
+MULTI_GPU_SIGNS = re.compile(
+    r"torchrun|torch\.distributed|accelerate\s+launch|deepspeed|horovodrun|\bmpirun\b|"
+    r"\bmpiexec\b|\bsrun\b|nproc_per_node|-ntmpi|-gpu_id|CUDA_VISIBLE_DEVICES|"
+    r"lightning|DataParallel|\+devices|-nb\s+gpu|--gpus?\b|num_gpus|n_gpus|devices=", re.I)
+LAUNCHERS = re.compile(r"\bsrun\b|\bmpirun\b|\bmpiexec\b|\bparallel\b|greasy|"
+                       r"xargs\s+-P|&\s*$|\bwait\b|torchrun|charmrun", re.I | re.M)
+CONTAINER_RUN = re.compile(r"\b(apptainer|singularity)\s+(exec|run|shell)\b(?P<rest>.*)",
+                           re.I)
+# Program files a script runs (python x.py, bash x.sh, ./x): their text is
+# searched for GPU_SIGNS_ERE when the script itself shows no GPU use.
+PROGRAM_FILE = re.compile(
+    r"(?:\bpython[\d.]*\s+(?:-\S+\s+)*|\b(?:ba)?sh\s+|(?<![\w/.])(?=\./))"
+    r"(?P<f>[A-Za-z0-9_./~+\-]+\.(?:py|sh)|\./[A-Za-z0-9_.+\-]+)")
+GPU_SIGNS_ERE = ("cuda|torch|tensorflow|keras|jax|cupy|numba|gpu|nvidia|accelerate|"
+                 "lightning|vllm|deepspeed|transformers")
+NO_GPU_SIGN = "Nothing in the script's commands points to GPU use"
+
+# GPU use is not in TRUBA's accounting (ARF does not record it; ARF-ACC's
+# gres/gpuutil stayed empty, 2026-12-22). This block, after a GPU job's
+# #SBATCH lines, logs it every 30 s to gpu-usage-JOBID.csv in the job's
+# folder and prints a summary to the job's output when the script ends.
+# The logger is started inside $( ): it is not a child job of the script, so
+# a bare `wait` in the script does not wait for it. It sees the first node's
+# GPUs only.
+GPU_LOG_FILE = "gpu-usage-{job_id}.csv"
+GPU_LOG_BLOCK = r"""# truba-mcp: log GPU use every 30 s; print a summary when the script ends
+TRUBA_MCP_GPU_LOG="$PWD/gpu-usage-$SLURM_JOB_ID.csv"
+TRUBA_MCP_GPU_PID=$(nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits -l 30 > "$TRUBA_MCP_GPU_LOG" 2>/dev/null & echo $!)
+truba_mcp_gpu_summary() {
+  kill "$TRUBA_MCP_GPU_PID" 2>/dev/null
+  awk -F', *' '$3 ~ /^[0-9]+$/ { if (!($2 in n)) k++; n[$2]++; s[$2] += $3; if ($4 > m[$2]) m[$2] = $4; t[$2] = $5 }
+    END { for (g in n) { a = s[g] / n[g]; printf "truba-mcp: GPU %s was busy %.0f%% on average (%d looks, every 30 s), memory up to %.1f of %.0f GiB%s\n", g, a, n[g], m[g] / 1024, t[g] / 1024, (m[g] < 100 ? " - nothing ran on it" : (a < 10 ? " - it sat mostly idle" : "")) }
+          if (!k) print "truba-mcp: no GPU use was recorded" }' "$TRUBA_MCP_GPU_LOG" 2>/dev/null
+}
+trap truba_mcp_gpu_summary EXIT"""
+
+
+def script_body(script: str) -> list[str]:
+    """The script's command lines (after the #SBATCH block), without comments."""
+    lines, in_header = [], True
+    for raw in script.splitlines():
+        line = raw.strip()
+        if in_header and (not line or line.startswith("#")):
+            continue
+        in_header = False
+        if line and not line.startswith("#"):
+            lines.append(line)
+    return lines
+
+
+def program_files(script: str) -> list[str]:
+    """Python and shell files the script's commands run, at most 10."""
+    files: list[str] = []
+    for line in script_body(script):
+        for m in PROGRAM_FILE.finditer(line):
+            f = m.group("f")
+            if f not in files and ".." not in f:
+                files.append(f)
+    return files[:10]
+
+
+def add_gpu_log(script: str) -> str:
+    """The script with GPU_LOG_BLOCK after its #SBATCH block (sbatch reads
+    directives only up to the first command), unless it logs GPU use already."""
+    if "gpu-usage-" in script:
+        return script
+    lines = script.splitlines()
+    at = 0
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            break
+        at = i + 1
+    return "\n".join(lines[:at] + GPU_LOG_BLOCK.splitlines() + lines[at:]) + "\n"
+
+
+def usage_hints(script: str, opts: dict[str, str], gpus: int | None, cpn: int | None,
+                program_text: str = "") -> tuple[list[str], list[str]]:
+    """Signs that a job will not use what it reserves: (warnings, hints).
+    The warning is sure (a container that cannot see the GPUs); hints are
+    likely, judged from the script's commands (and program_text: words found
+    in the programs it runs)."""
+    body = script_body(script)
+    text = "\n".join(body)
+    warnings: list[str] = []
+    hints: list[str] = []
+    if not body:
+        return warnings, hints
+    if gpus:
+        for line in body:
+            m = CONTAINER_RUN.search(line)
+            if m and not re.search(r"--nv\b|--nvccli\b", m.group("rest")):
+                warnings.append(f"The job reserves {gpus} GPU(s) per node but runs a container "
+                                f"without --nv ({line[:80]}): inside it the GPUs cannot be "
+                                "seen, so they sit idle. Write apptainer exec --nv IMAGE ...")
+                break
+        if (not warnings and not GPU_SIGNS.search(text)
+                and not GPU_SIGNS.search(program_text)):
+            hints.append(f"{NO_GPU_SIGN} (a CUDA module, --nv for a container, a GPU build "
+                         "of a program, a GPU library in the Python files it runs). If the "
+                         f"program does not use the GPU, the {gpus} GPU(s) per node sit idle "
+                         "while reserved. While it runs, job_usage shows how busy they are.")
+        if gpus > 1 and not MULTI_GPU_SIGNS.search(text):
+            hints.append(f"{gpus} GPUs per node, but nothing in the script spreads the work "
+                         "over them (torchrun --nproc_per_node, one srun or MPI task per GPU, "
+                         "or the program's own multi-GPU option). Many programs use only the "
+                         "first GPU; the others sit idle. job_usage shows each GPU's use.")
+    tasks = _int(opts.get("ntasks-per-node"))
+    if tasks is None and _int(opts.get("ntasks")):
+        tasks = _int(opts.get("ntasks")) // (_int((opts.get("nodes") or "1").split("-")[0]) or 1)
+    if tasks and tasks > 1 and not LAUNCHERS.search(text):
+        hints.append(f"{tasks} tasks per node are reserved, but no srun or mpirun starts them: "
+                     "the commands run once, as one process. Unless the program starts its "
+                     "own threads, most of the cores sit idle. A threaded program should ask "
+                     "for -n 1 -c N (and use N threads); separate runs can share the job with "
+                     "srun, GNU parallel or a job array.")
+    return warnings, hints
+
+
 def check_script(script: str, extra: dict[str, str] | None = None,
-                 cluster: str = "arf") -> dict:
+                 cluster: str = "arf", program_text: str = "") -> dict:
     """First-pass check of a job script against TRUBA's rules. cluster is where
     a script without --partition would go ("arf" or "arf-acc")."""
     opts = parse_directives(script)
@@ -406,8 +532,11 @@ def check_script(script: str, extra: dict[str, str] | None = None,
         problems.append("Jobs run only from under /arf/scratch on TRUBA; --chdir points "
                         "elsewhere.")
 
+    use_warnings, resource_use = usage_hints(script, opts, gpus, cpn, program_text)
+    warnings += use_warnings
+
     return {"cluster": cluster, "directives": opts, "cpus_per_node": cpn,
-            "gpus_per_node": gpus,
+            "gpus_per_node": gpus, "resource_use": resource_use,
             "cpus_per_node_after_memory": after,
             "problems": problems, "warnings": warnings, "notes": notes}
 

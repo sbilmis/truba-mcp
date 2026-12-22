@@ -1,3 +1,9 @@
+import os
+import shutil
+import subprocess
+
+import pytest
+
 from truba_mcp import rules
 
 
@@ -252,3 +258,88 @@ def test_kolyoz_details():
     r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-t 1:00:00", "--mem=2T")
     assert any("more than a kolyoz-cuda node" in p and "smp" not in p for p in r["problems"])
     assert rules.cluster_of("kolyoz-cuda") == "arf-acc" and rules.cluster_of("hamsi") == "arf"
+
+
+# --- will the job use what it reserves? (hints only) --------------------------------
+
+GPU_JOB = """#!/bin/bash
+#SBATCH -p akya-cuda
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -c 10
+#SBATCH --gres=gpu:1
+#SBATCH -t 01:00:00
+"""
+
+
+@pytest.mark.parametrize("body, hints, warning", [
+    ("python train.py\n", 1, False),
+    ("module load cuda\npython train.py\n", 0, False),
+    ("apptainer exec --nv /arf/sw/containers/x.sif python train.py\n", 0, False),
+    ("apptainer exec /arf/sw/containers/x.sif python train.py\n", 0, True),
+    ("singularity run img.sif\n", 0, True),
+    ("gmx mdrun -deffnm md\n", 0, False),
+    ("# torch is mentioned only in a comment\npython train.py\n", 1, False),
+])
+def test_gpu_use_hints(body, hints, warning):
+    r = rules.check_script(GPU_JOB + body)
+    assert len(r["resource_use"]) == hints, r["resource_use"]
+    assert any("without --nv" in w for w in r["warnings"]) is warning
+
+
+def test_several_gpus_and_tasks_hints():
+    two = GPU_JOB.replace("gpu:1", "gpu:2").replace("-c 10", "-c 20")
+    r = rules.check_script(two + "module load cuda\npython train.py\n")
+    assert len(r["resource_use"]) == 1 and r["resource_use"][0].startswith("2 GPUs per node")
+    for spread in ("torchrun --nproc_per_node=2 train.py", "srun python train.py",
+                   "python train.py --gpus 2"):
+        assert rules.check_script(two + "module load cuda\n" + spread + "\n")["resource_use"] == []
+    cpu = GPU_JOB.replace("akya-cuda", "hamsi").replace("#SBATCH --gres=gpu:1\n", "").replace(
+        "-n 1", "--ntasks-per-node=56").replace("#SBATCH -c 10\n", "")
+    r = rules.check_script(cpu + "./serial_program\n")
+    assert r["resource_use"][0].startswith("56 tasks per node are reserved, but no srun")
+    for started in ("srun ./prog", "mpirun ./prog", "parallel -j 56 ./prog ::: *", "./a &\nwait"):
+        assert rules.check_script(cpu + started + "\n")["resource_use"] == []
+    assert rules.check_script(GPU_JOB.replace("#SBATCH --gres=gpu:1\n", "").replace(
+        "akya-cuda", "hamsi") + "python x.py\n")["resource_use"] == []
+
+
+def test_program_files():
+    script = GPU_JOB + ("srun python3 -u train.py --epochs 3\nbash ./post.sh\n./run_all\n"
+                        "python -m pkg.main\npython ../up.py\n")
+    assert rules.program_files(script) == ["train.py", "./post.sh", "./run_all"]
+    assert rules.check_script(script, program_text="torch cuda")["resource_use"] == []
+
+
+def test_gpu_log_lines_go_after_the_sbatch_block():
+    out = rules.add_gpu_log(GPU_JOB + "set -e\npython train.py\n")
+    lines = out.splitlines()
+    first = lines.index(rules.GPU_LOG_BLOCK.splitlines()[0])
+    assert lines[first - 1] == "#SBATCH -t 01:00:00" and lines[-2:] == ["set -e", "python train.py"]
+    assert rules.parse_directives(out) == rules.parse_directives(GPU_JOB)
+    assert rules.add_gpu_log(out) == out
+
+
+@pytest.mark.skipif(not shutil.which("bash") or not shutil.which("awk"), reason="needs bash, awk")
+@pytest.mark.parametrize("ending, rc", [("sleep 1 &\nwait\necho done\n", 0),
+                                        ("sleep 1\nfalse\necho never\n", 1)])
+def test_gpu_log_lines_run(tmp_path, ending, rc):
+    # A stand-in nvidia-smi prints readings and keeps running, as -l does. The
+    # job must not wait for it, keep its own exit code, and print a summary.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "nvidia-smi"
+    fake.write_text("#!/bin/sh\nprintf '2026/12/22 10:00:00.000, 0, 0, 1, 16384\\n"
+                    "2026/12/22 10:00:30.000, 0, 0, 1, 16384\\n"
+                    "2026/12/22 10:00:00.000, 1, 96, 9000, 16384\\n'\nexec sleep 60\n")
+    fake.chmod(0o755)
+    job = tmp_path / "job.sh"
+    job.write_text(rules.add_gpu_log(GPU_JOB + "set -eu\necho start\n" + ending))
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SLURM_JOB_ID": "42"}
+    p = subprocess.run(["bash", str(job)], cwd=tmp_path, env=env, capture_output=True,
+                       text=True, timeout=20)
+    assert p.returncode == rc, p.stderr
+    out = p.stdout.splitlines()
+    assert "GPU 0 was busy 0% on average (2 looks" in out[-2] and "nothing ran on it" in out[-2]
+    assert "GPU 1 was busy 96%" in out[-1] and "idle" not in out[-1]
+    assert (tmp_path / "gpu-usage-42.csv").exists()

@@ -15,6 +15,9 @@ from datetime import datetime
 from typing import Any
 
 # sacct -P fields, in this order (no -X: steps carry MaxRSS).
+USAGE_FIELDS = ["job_id", "job_id_raw", "name", "state", "partition", "alloc_cpus",
+                "elapsed_s", "total_cpu", "alloc_tres", "nodes", "node_list", "workdir",
+                "start"]
 EFF_FIELDS = ["job_id", "name", "partition", "state", "alloc_cpus", "elapsed_s", "total_cpu",
               "timelimit_min", "alloc_tres", "max_rss", "nodes", "start"]
 WAIT_FIELDS = ["job_id", "partition", "state", "alloc_cpus", "nodes", "timelimit_min",
@@ -195,3 +198,141 @@ def _span(seconds: float) -> str:
     if s < 2 * 86400:
         return f"{s / HOUR:.1f} h"
     return f"{s / 86400:.1f} days"
+
+
+# --- one job: is it using what it reserved? ---------------------------------------
+
+IDLE_GPU = 10          # % busy, on average, below which a GPU sat mostly idle
+NO_GPU_MEMORY_MB = 100 # memory on a GPU below this: no program has it open
+
+
+def _gpu_rows(text: str, fields: list[str]) -> list[dict[str, Any]]:
+    rows = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != len(fields):
+            continue
+        row: dict[str, Any] = dict(zip(fields, parts))
+        for k in ("busy_percent", "memory_used_mb", "memory_total_mb"):
+            row[k] = float(row[k]) if re.fullmatch(r"[\d.]+", row[k]) else None
+        rows.append(row)
+    return rows
+
+
+def usage(acct: list[dict[str, str]], squeue: str, sstat: str, gpu_now: str,
+          gpu_log: str, log_file: str) -> dict[str, Any]:
+    """How much of what one job reserved it uses or used.
+
+    acct: sacct rows (allocation first, then steps); squeue: "STATE|TRES per
+    node|NODES" when it is queued; sstat: "STEP\tTRESUsageInTot" lines of a
+    running job; gpu_now: "node, index, busy, used MiB, total MiB" lines from
+    nvidia-smi run inside the job; gpu_log: the summary of its GPU log
+    ("first\tlast" then "index\tlooks\taverage\tmax MiB\ttotal MiB\tidle looks").
+    """
+    job = acct[0]
+    state = job["state"].split()[0]
+    q_state, _, rest = squeue.partition("|")
+    per_node, _, nodes_now = rest.partition("|")
+    out: dict[str, Any] = {"job_id": job["job_id"], "name": job["name"], "state": state,
+                           "partition": job["partition"], "cores": int(job["alloc_cpus"] or 0)}
+    warnings: list[str] = []
+    notes: list[str] = []
+    elapsed = int(job["elapsed_s"]) if job["elapsed_s"].isdigit() else 0
+    out["elapsed"] = _span(elapsed) if elapsed else "0 s"
+    if state == "PENDING" or job["start"] in ("", "None", "Unknown"):
+        out["note"] = "The job has not started; nothing to measure yet."
+        return out
+
+    # GPUs given: ARF-ACC records them; on ARF, squeue shows them while queued.
+    nodes = int(job["nodes"] or 1)
+    gpus = tres(job["alloc_tres"], "gres/gpu")
+    m = re.search(r"gpu(?::[\w]+)?:(\d+)", per_node)
+    if gpus.isdigit():
+        out["gpus"] = int(gpus)
+    elif m:
+        out["gpus"] = int(m.group(1)) * int(nodes_now or nodes)
+
+    # Cores: CPU time over cores x elapsed. A running job's steps report through
+    # sstat; finished steps through sacct.
+    live = {}
+    for line in sstat.splitlines():
+        step, _, t = line.partition("\t")
+        live[step.strip()] = cpu_seconds(tres(t, "cpu"))
+    if state == "RUNNING":
+        cpu_s = sum(max(cpu_seconds(r["total_cpu"]), live.get(r["job_id"], 0.0))
+                    for r in acct[1:])
+    else:
+        cpu_s = cpu_seconds(job["total_cpu"])
+    if out["cores"] and elapsed:
+        eff = min(cpu_s / (out["cores"] * elapsed), 1.0)
+        out["cpu_busy_percent"] = round(100 * eff)
+        if eff < LOW_CPU and elapsed >= 600:
+            if out.get("gpus"):
+                notes.append(f"Its {out['cores']} cores were busy {eff:.0%} of the time. On GPU "
+                             "partitions cores come with each GPU, so for a GPU job this "
+                             "matters less than the GPUs' use.")
+            else:
+                warnings.append(f"Its {out['cores']} cores were busy {eff:.0%} of the time"
+                                f"{' so far' if state == 'RUNNING' else ''}: most sat idle. "
+                                "Ask for fewer, or start the tasks with srun or mpirun, or "
+                                "run several jobs' work at once (job array, GNU parallel).")
+
+    now = _gpu_rows(gpu_now, ["node", "gpu", "busy_percent", "memory_used_mb",
+                              "memory_total_mb"])
+    if now:
+        out["gpu_now"] = now
+        for g in now:
+            where = f"GPU {g['gpu']} on {g['node']}"
+            if g["memory_used_mb"] is not None and g["memory_used_mb"] < NO_GPU_MEMORY_MB:
+                warnings.append(f"{where}: no program has memory on it, so nothing runs on it "
+                                "now. If it stays so, the job reserves a GPU it does not use.")
+            elif g["busy_percent"] is not None and g["busy_percent"] < IDLE_GPU:
+                notes.append(f"{where} was {g['busy_percent']:.0f}% busy at this look; "
+                             "programs pause at times (reading data, writing results): "
+                             "look again, or see the GPU log.")
+    elif gpu_now.strip() and out.get("gpus"):
+        notes.append("Could not look at the GPUs inside the job: " + gpu_now.strip()[:200])
+
+    lines = [ln for ln in gpu_log.splitlines() if ln.strip()]
+    if lines:
+        first, _, last = lines[0].partition("\t")
+        rows = [f for f in (ln.split("\t") for ln in lines[1:]) if len(f) == 6]
+        out.setdefault("gpus", len(rows) * nodes)
+        per_gpu = []
+        for f in rows:
+            looks = int(f[1])
+            g = {"gpu": f[0], "looks": looks, "average_busy_percent": round(float(f[2])),
+                 "memory_used_max_gb": round(float(f[3]) / 1024, 1),
+                 "memory_total_gb": round(float(f[4]) / 1024),
+                 "idle_share": round(int(f[5]) / looks, 2) if looks else None}
+            per_gpu.append(g)
+            if float(f[3]) < NO_GPU_MEMORY_MB:
+                if out["gpus"] == 1:
+                    warnings.append(f"No program had memory on the GPU in {looks} looks: the "
+                                    "job did not use its GPU. If the program has no GPU "
+                                    "support, run it on a CPU partition instead.")
+                else:
+                    warnings.append(f"GPU {g['gpu']}: no program had memory on it in {looks} "
+                                    "looks - nothing ran on it. Ask for fewer GPUs, or tell "
+                                    "the program to use all of them.")
+            elif g["average_busy_percent"] < IDLE_GPU:
+                warnings.append(f"GPU {g['gpu']} was busy {g['average_busy_percent']}% on "
+                                f"average over {looks} looks: it sat mostly idle. Check that "
+                                "the heavy part runs on the GPU, and that data loading keeps "
+                                "up (more data-loader workers, data on local disk).")
+        out["gpu_log"] = {"file": log_file, "from": first, "to": last, "every": "30 s",
+                          "gpus": per_gpu}
+        if nodes > 1:
+            out["gpu_log"]["covers"] = "the job's first node only"
+    elif log_file:
+        notes.append(f"The GPU log {log_file} has no readings: nvidia-smi gave no use figures "
+                     "(N/A). The GPU may be faulty; the job's output shows whether the "
+                     "program could use it. Tell TRUBA support the node's name if so.")
+    elif out.get("gpus") and state != "RUNNING":
+        notes.append("How busy its GPUs were is not known: TRUBA's accounting does not record "
+                     "GPU use. A job sent with submit_job logs it; for a script sent another "
+                     "way, add the GPU logging lines (truba_guide section using-what-you-"
+                     "reserve) after its #SBATCH lines.")
+    out["warnings"] = warnings
+    out["notes"] = notes
+    return out

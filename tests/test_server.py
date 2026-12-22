@@ -133,7 +133,7 @@ def test_tools_are_listed_read_only():
 
 
 READ_TOOLS = {"check_connection", "quota", "my_jobs", "job_details", "why_pending",
-              "job_history", "job_efficiency", "efficiency_summary", "wait_times",
+              "job_history", "job_efficiency", "job_usage", "efficiency_summary", "wait_times",
               "partitions", "check_job_script", "find_module", "list_files", "read_file",
               "search_docs", "truba_guide"}
 

@@ -3,12 +3,13 @@ commands, so every answer shows which cluster it came from."""
 
 import json
 import stat
+from pathlib import Path
 
 import pytest
 
 from test_server import STUBS, LocalRemote, call
 from test_submit import EXTRA_STUBS, SBATCH, SQUEUE
-from truba_mcp import server, submit
+from truba_mcp import rules, server, submit
 
 ACC_STUBS = {
     "id": "#!/bin/sh\necho tester\n",
@@ -169,7 +170,15 @@ def test_submit_and_cancel_on_arf_acc(both):
     (both / "config.toml").write_text('[submit]\npartitions = ["kolyoz-cuda"]\n'
                                       'max_cores = 16\nmax_gpus = 1\nmax_time = "01:00:00"\n')
     r = call("submit_job", {"script": KOLYOZ}).structured_content
+    # A GPU job whose commands show no GPU use waits for the user's yes.
+    assert not r["submitted"] and "resource_use" in r["reason"]
+    assert r["check"]["resource_use"][0].startswith(rules.NO_GPU_SIGN)
+    r = call("submit_job", {"script": KOLYOZ, "acknowledge_warnings": True}).structured_content
     assert r["submitted"] and r["cluster"] == "arf-acc" and r["job_id"] == "1724601"
+    sent = Path(r["script_file"]).read_text()
+    assert "gpu-usage-$SLURM_JOB_ID.csv" in sent and sent.index("#SBATCH -t") < sent.index(
+        "nvidia-smi") < sent.index("python train.py")
+    assert r["gpu_use_log"].startswith(f"{r['workdir']}/gpu-usage-1724601.csv")
     assert (both / "acc.log.submit").exists() and not (both / "arf.log.submit").exists()
     assert submit.read_log()[-1]["cluster"] == "arf-acc"
     r = call("cancel_job", {"job_id": "1724601", "cluster": "arf"})
@@ -212,3 +221,93 @@ def test_wait_times_and_efficiency_keep_clusters_apart(both):
     assert sorted((j["cluster"], j["job_id"]) for j in jobs) == [("arf", "5"), ("arf-acc", "5")]
     assert [j.get("gpus") for j in jobs if j["cluster"] == "arf-acc"] == [1]
     assert json.dumps(jobs)
+
+
+def test_check_looks_into_the_programs_a_gpu_script_runs(both):
+    work = both / "fs/arf/scratch/tester/gpu"
+    work.mkdir(parents=True)
+    script = KOLYOZ.replace("#SBATCH -t 00:10:00\n", f"#SBATCH -t 00:10:00\n#SBATCH --chdir={work}\n")
+    r = call("check_job_script", {"script": script}).structured_content
+    assert r["resource_use"] and r["resource_use"][0].startswith(rules.NO_GPU_SIGN)
+    (work / "train.py").write_text("import numpy as np\nimport torch\nx = torch.ones(3).cuda()\n")
+    r = call("check_job_script", {"script": script}).structured_content
+    assert r["resource_use"] == []
+    assert any("train.py" in n and "torch" in n for n in r["notes"])
+
+
+USAGE_ACCT = (
+    "1724700\t1724700\ttrain\tRUNNING\tkolyoz-cuda\t32\t1200\t00:00:00\t"
+    "billing=32,cpu=32,gres/gpu=2,mem=448000M,node=1\t1\tkolyoz9\t/arf/scratch/tester/gpu\t"
+    "2026-12-22T10:00:00\n"
+    "1724700.batch\t1724700.batch\tbatch\tRUNNING\t\t32\t1200\t00:00:00\t\t1\tkolyoz9\t\t"
+    "2026-12-22T10:00:00\n")
+
+
+def test_job_usage_running_gpu_job(both):
+    (both / "acc" / "sacct").write_text(sacct_stub(USAGE_ACCT))
+    (both / "acc" / "squeue").write_text("#!/bin/sh\necho 'RUNNING|gres:gpu:2|1'\n")
+    (both / "acc" / "sstat").write_text(
+        "#!/bin/sh\nprintf '1724700.batch\\tcpu=05:20:00,mem=1G\\n'\n")
+    (both / "acc" / "srun").write_text(
+        "#!/bin/sh\necho 'kolyoz9, 0, 97, 30210, 81559'\necho 'kolyoz9, 1, 0, 0, 81559'\n")
+    for f in ("sstat", "srun"):
+        (both / "acc" / f).chmod(0o755)
+    monkey_arf_has_no_such_job(both)
+    r = call("job_usage", {"job_id": "1724700"}).structured_content
+    assert r["cluster"] == "arf-acc" and r["gpus"] == 2 and r["cpu_busy_percent"] == 50
+    assert [g["busy_percent"] for g in r["gpu_now"]] == [97.0, 0.0]
+    assert len(r["warnings"]) == 1 and r["warnings"][0].startswith("GPU 1 on kolyoz9: no program")
+    assert any("cores come with each GPU" in n for n in r["notes"]) is False
+
+
+def sacct_stub(rows: str) -> str:
+    """sacct that answers -o WorkDir and -o JobIDRaw from the first row."""
+    first = rows.split("\n")[0].split("\t")
+    return (f"#!/bin/sh\ncase \"$*\" in *'-o WorkDir'*) echo '{first[11]}' ;;\n"
+            f"  *'-o JobIDRaw'*) echo '{first[1]}' ;;\n  *) printf '{rows}' ;;\nesac\n")
+
+
+def monkey_arf_has_no_such_job(both):
+    (both / "arf" / "sacct").write_text("#!/bin/sh\nexit 0\n")
+
+
+def test_job_usage_finished_jobs(both):
+    log = both / "fs" / "gpu-usage-1724701.csv"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(f"2026/12/22 10:{i:02d}:00.000, 0, {90 if i % 2 else 80}, 30000, 81559\n"
+                           f"2026/12/22 10:{i:02d}:00.000, 1, 3, 20000, 81559\n"
+                           for i in range(10)))
+    acct = (f"1724701\t1724701\ttrain\tCOMPLETED\tkolyoz-cuda\t32\t3600\t01:00:00\t"
+            f"cpu=32,gres/gpu=2,node=1\t1\tkolyoz9\t{log.parent}\t2026-12-22T10:00:00\n")
+    (both / "acc" / "sacct").write_text(sacct_stub(acct))
+    (both / "acc" / "squeue").write_text("#!/bin/sh\nexit 0\n")
+    monkey_arf_has_no_such_job(both)
+    r = call("job_usage", {"job_id": "1724701"}).structured_content
+    gpus = r["gpu_log"]["gpus"]
+    assert [(g["gpu"], g["looks"], g["average_busy_percent"]) for g in gpus] == [
+        ("0", 10, 85), ("1", 10, 3)]
+    assert r["warnings"] == [w for w in r["warnings"] if w.startswith("GPU 1 was busy 3%")] != []
+    assert r["cpu_busy_percent"] == 3 and any("cores come with each GPU" in n for n in r["notes"])
+    # A CPU job on ARF that left most cores idle.
+    acct = ("801\t801\tsim\tCOMPLETED\thamsi\t56\t7200\t02:00:00\tcpu=56,node=1\t1\t"
+            "hamsi5\t/arf/scratch/tester\t2026-12-22T08:00:00\n")
+    (both / "arf" / "sacct").write_text(sacct_stub(acct))
+    (both / "acc" / "sacct").write_text("#!/bin/sh\nexit 0\n")
+    r = call("job_usage", {"job_id": "801"}).structured_content
+    assert r["cluster"] == "arf" and "gpus" not in r and r["cpu_busy_percent"] == 2
+    assert r["warnings"][0].startswith("Its 56 cores were busy 2% of the time: most sat idle")
+
+
+def test_job_usage_takes_the_newer_of_two_jobs_with_one_id(both):
+    old = ("1724702\t1724702\told\tCOMPLETED\thamsi\t56\t600\t09:00:00\tcpu=56,node=1\t1\t"
+           "hamsi1\t/arf/scratch/tester\t2019-03-01T10:00:00\n")
+    new = ("1724702\t1724702\tnew\tCOMPLETED\tkolyoz-cuda\t16\t600\t00:10:00\t"
+           "cpu=16,gres/gpu=1,node=1\t1\tkolyoz9\t/arf/scratch/tester\t2026-12-22T10:00:00\n")
+    (both / "arf" / "sacct").write_text(sacct_stub(old))
+    (both / "acc" / "sacct").write_text(sacct_stub(new))
+    (both / "acc" / "squeue").write_text("#!/bin/sh\nexit 0\n")
+    r = call("job_usage", {"job_id": "1724702"}).structured_content
+    assert r["cluster"] == "arf-acc" and r["name"] == "new"
+    assert any("Both clusters have a job 1724702" in n for n in r["notes"])
+    assert call("job_usage", {"job_id": "1724702", "cluster": "arf"}).structured_content[
+        "name"] == "old"

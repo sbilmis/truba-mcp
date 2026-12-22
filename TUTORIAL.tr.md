@@ -81,6 +81,13 @@ Slurm sürümünü söyler. Bunun yerine bir hata bildirirse
 Codex, Antigravity ya da Gemini CLI mı kullanıyorsunuz? Komutları
 [MCP.md](MCP.md#install)'de; aşağıdakilerin hepsi aynı şekilde çalışır.
 
+Projenizin ARF-ACC'ye (kolyoz-cuda, H100 ve H200 GPU'lar) erişimi var mı?
+Önce bir kez `ssh USERNAME@172.16.6.16` ile bağlanın, sonra yukarıdaki komuta
+`-e TRUBA_ACC_HOST=USERNAME@172.16.6.16` ekleyin. Asistan iki kümeyi birlikte
+kapsar ve her işin hangisinde olduğunu söyler. ARF-ACC'nin kendi kuralları
+vardır (GPU başına 16 çekirdek, `-N` zorunlu, `-C H100` ya da `-C H200`);
+asistan bunları bilir.
+
 **İsteğe bağlı: TRUBA kuralları proje klasörünüzde.** Asistanlar Slurm'ü genel
 olarak bilir, TRUBA ise birkaç noktada ondan ayrılır:
 - düğüm başına çekirdek sayısı belirli değerlerden biri olmalıdır;
@@ -220,6 +227,21 @@ fazla belleğe ihtiyacınız varsa GPU'ları ve çekirdekleri birlikte artırın
 Aynı şey diğer kuyruklar için de, kendi çekirdek başına bellek sınırlarıyla
 geçerlidir.
 
+### İş ayırdığını kullanacak mı?
+
+Ayırdığınız GPU, programınız kullansa da kullanmasa da sizindir ve bedeli
+düşülür. Farkına varmadan GPU harcamanın sık rastlanan yolları:
+* programın ya da PyTorch'un yalnızca CPU ile çalışan bir sürümü;
+* `--nv` olmadan başlatılan bir konteyner;
+* istediğiniz iki GPU'dan yalnızca ilkini kullanan bir program.
+
+Betikte bunun izleri varsa kontrol ipuçları verir. Örneğin betik bir GPU
+ayırıyor, ama içinde GPU kullanımına işaret eden hiçbir şey yok (CUDA modülü
+yok, `--nv` yok, çalıştırdığı Python dosyalarında GPU kütüphanesi yok). Böyle
+bir ipucu aldığınızda programınız GPU'yu gerçekten kullanıyorsa bunu söyleyip
+devam edin. Emin değilseniz işi bir kez çalıştırıp sonraki bölümdeki gibi
+sorun.
+
 Betikten memnun kaldığınızda onu bir TRUBA terminalinden kendiniz gönderin:
 
 ```bash
@@ -267,6 +289,28 @@ israf eden işler başta gelir, her biri için de bir öneri verilir. Etkileşim
 oturumlar (Open OnDemand'da Jupyter ya da MATLAB, `srun --pty bash`) çoğu zaman
 listenin başındadır: siz okurken ya da yazarken de çekirdekleri ayrılmış
 kalır.
+
+**GPU işim GPU'larını kullanıyor mu?** (`job_usage`)
+
+> 1234567 numaralı iş GPU'larını kullanıyor mu?
+
+İş çalışırken asistan GPU'lara işin içinden bakar ve her birinin ne kadar
+meşgul olduğunu söyler. Üzerinde hiçbir programın belleği olmayan bir GPU'da
+hiçbir şey çalışmıyordur. Program hazırlık aşamasını geçsin diye işin
+başlamasından birkaç dakika sonra sorun.
+
+İş bittikten sonra bu daha zordur, çünkü TRUBA GPU'ların ne kadar meşgul
+olduğunu kaydetmez. Asistandan GPU kayıt satırlarını isteyin (`truba_guide`,
+`using-what-you-reserve` bölümü) ve bunları GPU işlerinizin `#SBATCH`
+satırlarından sonra ekleyin. Bu satırlar GPU kullanımını 30 saniyede bir
+`gpu-usage-JOBID.csv` dosyasına yazar ve işin çıktısının sonuna şöyle bir
+satır ekler:
+
+```text
+truba-mcp: GPU 0 was busy 0% on average (4 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
+```
+
+`job_usage` bu dosyayı okur ve boşta kalan her GPU için sizi uyarır.
 
 **İşlerim gerçekte ne kadar bekliyor?** (`wait_times`)
 

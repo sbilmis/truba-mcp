@@ -78,6 +78,13 @@ account and the Slurm version. If it reports an error instead, see
 Using Codex, Antigravity or Gemini CLI instead? Their commands are in
 [MCP.md](MCP.md#install); everything below works the same.
 
+Does your project have access to ARF-ACC (kolyoz-cuda, H100 and H200 GPUs)?
+Log in once with `ssh USERNAME@172.16.6.16`, then add
+`-e TRUBA_ACC_HOST=USERNAME@172.16.6.16` to the command above. The assistant
+then covers both clusters and says which one each job is on. ARF-ACC has its
+own rules (16 cores per GPU, `-N` required, `-C H100` or `-C H200`); the
+assistant knows them.
+
 **Optional: TRUBA's rules in your project folder.** Assistants know Slurm in
 general, and TRUBA differs from it: exact cores per node, GPUs and cores
 counted together, jobs that must run from `/arf/scratch`. With truba-mcp
@@ -206,6 +213,20 @@ cores. If you need more memory, ask for more GPUs and cores together.
 `check_job_script` warns about this and says how many cores the job would get.
 The same holds on the other partitions, with their own memory per core.
 
+### Will the job use what it reserves?
+
+A GPU you reserve is yours, and charged, whether your program uses it or not.
+Some common ways to waste one without noticing:
+* a CPU-only build of the program or of PyTorch;
+* a container started without `--nv`;
+* a program that uses only the first of the two GPUs you asked for.
+
+The check gives hints when the script shows signs of this. For example, it
+reserves a GPU but nothing in it (no CUDA module, no `--nv`, no GPU library in
+the Python files it runs) points to GPU use. If you get such a hint and your
+program does use the GPU, say so and go on. If you are not sure, run it once
+and ask, as in the next section.
+
 When you are happy, submit it yourself from a TRUBA terminal:
 
 ```bash
@@ -252,6 +273,27 @@ You get the core-hours your jobs reserved but left idle, the jobs that wasted
 the most first, and advice for each. Interactive sessions (Open OnDemand
 Jupyter or MATLAB, `srun --pty bash`) often top the list: their cores stay
 reserved while you read or type.
+
+**Is my GPU job using its GPUs?** (`job_usage`)
+
+> Is job 1234567 using its GPUs?
+
+While the job runs, the assistant looks at its GPUs from inside the job and
+tells you how busy each one is. A GPU with no program memory on it is running
+nothing. Ask a few minutes after the start, once the program is past its
+setup.
+
+After the job ends it is harder, because TRUBA does not record how busy GPUs
+were. Ask the assistant for the GPU logging lines (`truba_guide`, section
+`using-what-you-reserve`) and put them after the `#SBATCH` lines of your GPU
+jobs. They write the GPU use every 30 seconds to `gpu-usage-JOBID.csv`, and
+put a line like this at the end of the job's output:
+
+```text
+truba-mcp: GPU 0 was busy 0% on average (4 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
+```
+
+`job_usage` reads the file and warns you about any GPU that sat idle.
 
 **How long do my jobs really wait?** (`wait_times`)
 

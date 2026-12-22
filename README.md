@@ -3,12 +3,13 @@
 <!-- mcp-name: io.github.sbilmis/truba-mcp -->
 
 An [MCP](https://modelcontextprotocol.io/) server that lets an AI assistant
-answer questions about **your own** TRUBA situation:
+answer questions about **your own** TRUBA situation, on ARF and, if you
+have access, ARF-ACC (kolyoz-cuda: H100 and H200 GPUs):
 - your quota;
 - why your job waits;
 - when a job would start;
 - what a partition allows now;
-- how well your jobs use what they reserve.
+- whether your jobs use the cores and GPUs they reserve.
 
 It also searches the TRUBA documentation, and gives the assistant TRUBA's job
 rules as checked on the cluster. It works with:
@@ -30,7 +31,8 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 ## What it does and does not do
 
 * It runs on **your computer** and connects to an ARF login node over SSH,
-  **as your own user**. The TRUBA VPN must be connected.
+  **as your own user**, and to the ARF-ACC login node too if you set it up
+  ([below](#arf-acc-kolyoz-cuda)). The TRUBA VPN must be connected.
 * By default it **only reads**: it submits, cancels and changes nothing. Job
   scripts are checked with `sbatch --test-only`, which submits nothing.
   Submitting and cancelling are extra tools that exist only if you turn them
@@ -52,16 +54,21 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 | `why_pending` | Why a job waits, in plain words, with its priority components | `squeue`, `sprio` |
 | `job_history` | Recent jobs, filterable by state (FAILED, TIMEOUT, ...); cores given and asked for | `sacct` |
 | `job_efficiency` | How well one finished job used its cores and memory | `seff` |
+| `job_usage` | Is a running or finished job using its cores and GPUs: core use, each GPU now, and the job's GPU log ([below](#is-the-job-using-what-it-reserves)) | `sacct`, `sstat`, `srun --overlap nvidia-smi` |
 | `efficiency_summary` | Your finished jobs of the last days: idle core-hours, time used against the limit, peak memory, advice per job | `sacct` |
 | `wait_times` | How long your own jobs really waited, by partition and time limit | `sacct` |
 | `partitions` | Partitions now: limits, idle and busy cores | `sinfo`, `scontrol show partition` |
-| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted | `sbatch --test-only` |
+| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted; hints when the job would leave cores or GPUs idle | `sbatch --test-only` |
 | `find_module` | Installed software modules matching a name | `module avail` |
 | `list_files`, `read_file` | Folders and text files (job output, scripts) in home and scratch | `find`, `head`, `tail` |
 | `search_docs` | Search docs.truba.gov.tr (a copy on your computer, refreshed weekly), the `myquota` tips and your own notes | your computer |
 | `truba_guide` | TRUBA's job rules for the assistant, or one section of them (see AGENTS.md below) | your computer |
 
 The same notes are also offered as the MCP resource `truba://agents.md`.
+
+With ARF-ACC set up, the tools cover both clusters and say which cluster each
+job, partition or module is on. Tools that take a job ID look on ARF first,
+then on ARF-ACC; a `cluster` argument picks one.
 
 ## Install
 
@@ -136,9 +143,63 @@ gemini mcp list        # truba: Connected
 Desktop apps often do not see the `PATH` of your terminal: if the server does
 not start, give the full path of `uvx` (`which uvx` shows it).
 
+To use ARF-ACC as well, add `TRUBA_ACC_HOST=USERNAME@172.16.6.16` in the
+same way as `TRUBA_HOST` (for example `-e TRUBA_ACC_HOST=...` for Claude Code).
+
 **Windows**: the built-in OpenSSH client works. It cannot share one
 connection between calls, so truba-mcp opens a new one for each call, which
 is slower.
+
+## ARF-ACC (kolyoz-cuda)
+
+ARF-ACC is a separate Slurm cluster with its own login node (cuda-ui,
+172.16.6.16), queue, job IDs and modules. It shares `/arf` with ARF. TRUBA
+gives access to research-centre infrastructure projects and projects with a
+ULAKBİM contract; other users run GPU jobs on akya-cuda and barbun-cuda
+(docs). If your account has access, set `TRUBA_ACC_HOST`, and log in once
+from a terminal first (`ssh USERNAME@172.16.6.16`).
+
+Its rules differ from ARF's (checked on 2026-12-22, `truba_guide` section
+`arf-acc`):
+- 16 cores for each GPU, per node;
+- `-N` is required;
+- the GPU type is chosen with `-C H100` or `-C H200`;
+- a job without `-t` gets 2 minutes.
+
+## Is the job using what it reserves?
+
+Reserved cores and GPUs are charged, and kept from other users, whether your
+program uses them or not. A job that asks for two GPUs and uses one, or a
+CPU-only program on a GPU node, is easy to miss. truba-mcp looks for this
+three times:
+
+1. **Before submitting**, `check_job_script` gives `resource_use` hints:
+   * a GPU job whose commands show no GPU use (no CUDA module, no `--nv`, no
+     GPU library in the Python files the script runs);
+   * several GPUs with nothing that spreads the work over them;
+   * many tasks with no `srun` or `mpirun` to start them.
+
+   A container started without `--nv` is a warning: it cannot see the GPUs.
+   `submit_job` does not submit until you have seen the hints and agreed.
+2. **While it runs**, `job_usage` shows how busy the cores are. For a GPU job
+   it also shows each GPU, from a quick `nvidia-smi` started inside the job
+   (`srun --overlap`). A GPU with no program memory on it is running nothing.
+3. **After it ends**, `job_usage` shows the cores' use from accounting.
+   TRUBA's accounting does not record how busy GPUs were, so a GPU job needs
+   its own log:
+   * `submit_job` adds a few lines after the `#SBATCH` lines of a GPU job
+     (turn this off with `log_gpu_use = false`);
+   * the lines write `gpu-usage-JOBID.csv` in the job's folder every 30
+     seconds;
+   * at the end they print a line like this to the job's output:
+
+   ```text
+   truba-mcp: GPU 0 was busy 0% on average (4 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
+   ```
+
+   `job_usage` reads that file. For scripts you submit yourself, copy the
+   lines from `truba_guide` (section `using-what-you-reserve`). They see the
+   GPUs of the job's first node only.
 
 ## AGENTS.md: TRUBA's rules for any assistant
 
@@ -175,6 +236,7 @@ optional there.
 | Variable | Meaning |
 | --- | --- |
 | `TRUBA_HOST` | SSH destination: `USERNAME@172.16.6.11` or a `Host` alias from `~/.ssh/config`. Login nodes: 172.16.6.11 to 172.16.6.15. Default 172.16.6.11 |
+| `TRUBA_ACC_HOST` | SSH destination of the ARF-ACC login node: `USERNAME@172.16.6.16` or a `Host` alias. Not set: ARF only |
 | `TRUBA_DEFAULT_QOS` | QOS that `check_job_script` uses for its estimate when the call names none, e.g. `normal`. Useful when your account has a special QOS but you want the wait a regular user would see |
 | `TRUBA_DOCS` | More documentation to search: files, folders or glob patterns, separated by `:` |
 | `TRUBA_WEB_DOCS` | `0` leaves docs.truba.gov.tr out of `search_docs` |
@@ -203,8 +265,9 @@ What guards a submit:
 
 1. **The check comes first.** Every submit runs the full `check_job_script`
    check first, and nothing is submitted if it finds a problem or
-   `sbatch --test-only` refuses the job. If the check has warnings, the
-   assistant must show them to you and may submit only if you agree.
+   `sbatch --test-only` refuses the job. If the check has warnings, or hints
+   that the job would leave cores or GPUs idle, the assistant must show them
+   to you and may submit only if you agree.
 2. **Your limits.** A job larger than the limits in your settings file is
    refused. The limits cover partitions, nodes, cores (including the cores
    that extra memory brings), GPUs, time limit, QOS, jobs per session (a job
@@ -225,7 +288,7 @@ The settings file (`~/.config/truba-mcp/config.toml`), with the defaults:
 
 ```toml
 [submit]
-partitions = ["debug"]          # e.g. ["debug", "hamsi", "orfoz"]
+partitions = ["debug"]          # e.g. ["debug", "hamsi", "orfoz", "kolyoz-cuda"]
 max_nodes = 1
 max_cores = 56                  # per job, all nodes together
 max_gpus = 0                    # per job, all nodes together
@@ -234,7 +297,12 @@ max_jobs_per_session = 3        # submits while one MCP session runs
 max_jobs_in_queue = 10          # refuse when you already have this many queued
 qos = ["normal"]                # QOS a job may name; the first is used by default
 cancel = "submitted-here"       # or "own": any of your jobs
+log_gpu_use = true              # add lines to GPU jobs that log GPU use (job_usage reads it)
 ```
+
+A job goes to the cluster of its partition: kolyoz-cuda goes to ARF-ACC.
+`cancel_job` cancels a job on the cluster `submit_job` sent it to. Job IDs
+are per cluster, so for another job (with `cancel = "own"`) name the cluster.
 
 A misspelled or wrong setting is an error, never a wider limit.
 
@@ -252,6 +320,7 @@ connected. Each level adds to the one before:
 
 ```bash
 export TRUBA_HOST=USERNAME@172.16.6.11
+export TRUBA_ACC_HOST=USERNAME@172.16.6.16    # optional: the ARF-ACC tests
 TRUBA_LIVE=1 uv run pytest tests/test_live.py -rs            # read-only, nothing submitted
 TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 uv run pytest tests/test_live.py -rs
 TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 TRUBA_LIVE_RUNS=1 uv run pytest tests/test_live.py -rs
@@ -263,6 +332,10 @@ TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 TRUBA_LIVE_RUNS=1 uv run pytest tests/test_live.p
   - it submits two small debug jobs;
   - it submits and cancels one held debug job through `submit_job` and
     `cancel_job`;
+  - it runs two jobs that leave their GPU idle on purpose (about 2 minutes on
+    kolyoz-cuda and on akya-cuda), to check that `job_usage` and the GPU log
+    report it;
+  - on ARF-ACC it submits held kolyoz-cuda jobs and one through `submit_job`;
   - it cancels every job it submitted.
 - `TRUBA_LIVE_RUNS=1` runs that job for about a minute on every partition:
   - this costs about 3 core-hours of your allocation and 2 GPU-minutes;

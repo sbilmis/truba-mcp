@@ -796,3 +796,58 @@ def test_acc_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch
         assert c["cancelled"] and c["cluster"] == "arf-acc"
     finally:
         server.disable_submit_tools()
+
+
+# --- is a GPU job using its GPU? (real jobs; an idle GPU on purpose) ------------------
+
+@needs_jobs
+@pytest.mark.parametrize("partition, cores", [("kolyoz-cuda", 16), ("akya-cuda", 10)])
+def test_idle_gpu_is_reported_while_running_and_after(partition, cores, test_dir, tmp_path,
+                                                      monkeypatch):
+    if partition == "kolyoz-cuda" and not os.environ.get("TRUBA_ACC_HOST"):
+        pytest.skip("needs TRUBA_ACC_HOST")
+    (tmp_path / "config.toml").write_text(
+        f'[submit]\npartitions = ["{partition}"]\nmax_time = "00:05:00"\nmax_cores = {cores}\n'
+        'max_gpus = 1\n')
+    monkeypatch.setenv("TRUBA_MCP_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(server, "_session_submits", 0)
+    nodes = "#SBATCH -N 1\n"
+    script = (f"#!/bin/bash\n#SBATCH -p {partition}\n#SBATCH -J mcp-test-gpu-idle\n{nodes}"
+              f"#SBATCH -n 1\n#SBATCH -c {cores}\n#SBATCH --gres=gpu:1\n#SBATCH -t 00:04:00\n"
+              "#SBATCH -o idle-%j.out\necho start\nsleep 100\necho end\n")
+    server.enable_submit_tools()
+    try:
+        r = ok("submit_job", {"script": script, "workdir": f"{test_dir}/gpu-idle"})
+        assert not r["submitted"] and r["check"]["resource_use"], r
+        r = ok("submit_job", {"script": script, "workdir": f"{test_dir}/gpu-idle",
+                              "acknowledge_warnings": True})
+        assert r["submitted"] and "gpu_use_log" in r, r
+        job_id, workdir, c = r["job_id"], r["workdir"], r["cluster"]
+        run = sh_acc if c == "arf-acc" else sh
+        try:
+            for _ in range(30):
+                state = run(f"squeue -h -j {job_id} -o %T").strip()
+                if state != "PENDING":
+                    break
+                time.sleep(10)
+            if state == "PENDING":
+                pytest.skip(f"{partition}: the test job did not start in 5 minutes")
+            time.sleep(15)
+            u = ok("job_usage", {"job_id": job_id, "cluster": c})
+            assert u["state"] == "RUNNING" and u["gpus"] == 1, u
+            assert u["gpu_now"] and u["gpu_now"][0]["memory_used_mb"] < 100, u
+            assert any("no program has memory on it" in w for w in u["warnings"]), u
+            for _ in range(30):
+                if not run(f"squeue -h -j {job_id} -o %T").strip():
+                    break
+                time.sleep(10)
+        finally:
+            run(f"squeue -h -j {job_id} -o %i | grep -q . && scancel {job_id}; true")
+        out = run(f"cat {workdir}/idle-{job_id}.out")
+        assert "start" in out and "end" in out and "nothing ran on it" in out, out
+        u = ok("job_usage", {"job_id": job_id, "cluster": c})
+        assert u["gpu_log"]["gpus"][0]["looks"] >= 3, u
+        assert any("did not use its GPU" in w for w in u["warnings"]), u
+    finally:
+        server.disable_submit_tools()

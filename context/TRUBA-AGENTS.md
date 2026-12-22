@@ -195,6 +195,55 @@ in the docs, was not open to the account used for checking.
   folder, the job script's name, the node list, the error messages and the
   steps that lead to the error (docs).
 
+## Using what the job reserves
+
+Reserved cores and GPUs are charged, and kept from others, whether the
+program uses them or not; TRUBA watches this. Many users do not know when
+their job leaves a GPU idle. Check before and after:
+
+- Before submitting, check_job_script lists `resource_use` hints, and a
+  warning for a container run without `--nv` (it cannot see the GPUs). The
+  hints flag:
+  - a GPU job whose commands show no GPU use (no CUDA module, no `--nv`, no GPU
+    library in the Python files it runs);
+  - several GPUs and nothing that spreads the work over them;
+  - many tasks and no srun or mpirun to start them.
+
+  Show them to the user before submitting.
+- Common causes:
+  - a CPU-only build of the program, or of PyTorch or TensorFlow;
+  - a container run without `--nv`;
+  - a program that uses only the first of several GPUs (use `torchrun
+    --nproc_per_node=N`, one srun task per GPU, or the program's multi-GPU
+    option);
+  - a threaded program given tasks (`-n N`) instead of threads (`-n 1 -c N`);
+  - data loading too slow to keep the GPU busy.
+- While the job runs, job_usage shows how busy its cores are. For a GPU job it
+  also shows each GPU, from a quick `nvidia-smi` inside the job (`srun
+  --jobid=JOBID --overlap nvidia-smi`). No program memory on a GPU means
+  nothing runs on it.
+- After the job ends, job_usage, efficiency_summary and `seff` show core use
+  from accounting. TRUBA's accounting does not record GPU use: ARF does not
+  record GPUs at all, and ARF-ACC records how many, not how busy (checked).
+  The lines below log it. Put them after the #SBATCH lines. They write
+  `gpu-usage-JOBID.csv` in the job's folder every 30 s, and print a summary
+  at the end of the job's output; job_usage reads that file. submit_job adds
+  them to GPU jobs. They see the GPUs of the job's first node only, and a bare
+  `wait` in the script does not wait for them.
+
+```bash
+# truba-mcp: log GPU use every 30 s; print a summary when the script ends
+TRUBA_MCP_GPU_LOG="$PWD/gpu-usage-$SLURM_JOB_ID.csv"
+TRUBA_MCP_GPU_PID=$(nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits -l 30 > "$TRUBA_MCP_GPU_LOG" 2>/dev/null & echo $!)
+truba_mcp_gpu_summary() {
+  kill "$TRUBA_MCP_GPU_PID" 2>/dev/null
+  awk -F', *' '$3 ~ /^[0-9]+$/ { if (!($2 in n)) k++; n[$2]++; s[$2] += $3; if ($4 > m[$2]) m[$2] = $4; t[$2] = $5 }
+    END { for (g in n) { a = s[g] / n[g]; printf "truba-mcp: GPU %s was busy %.0f%% on average (%d looks, every 30 s), memory up to %.1f of %.0f GiB%s\n", g, a, n[g], m[g] / 1024, t[g] / 1024, (m[g] < 100 ? " - nothing ran on it" : (a < 10 ? " - it sat mostly idle" : "")) }
+          if (!k) print "truba-mcp: no GPU use was recorded" }' "$TRUBA_MCP_GPU_LOG" 2>/dev/null
+}
+trap truba_mcp_gpu_summary EXIT
+```
+
 ## Files and storage
 
 - /arf/home/$USER and /arf/scratch/$USER have a per-user quota (docs: 2 TB
@@ -227,6 +276,7 @@ which cluster each job or partition is on.
 | What is in the queue, why does a job wait? | my_jobs, why_pending, job_details |
 | Will this script be accepted, and when would it start? | check_job_script |
 | What happened to finished jobs? | job_history, job_efficiency, read_file |
+| Is this job using the cores and GPUs it reserved (now, or when it ended)? | job_usage |
 | Are my jobs sized well? | efficiency_summary |
 | How long do my jobs really wait? | wait_times |
 | What do the partitions allow, what is free? | partitions |

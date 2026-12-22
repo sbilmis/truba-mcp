@@ -38,6 +38,7 @@ max_jobs_per_session = 3        # submits while one MCP session runs
 max_jobs_in_queue = 10          # refuse when you already have this many queued
 qos = ["normal"]                # QOS a job may name; the first is used by default
 cancel = "submitted-here"       # or "own": any of your jobs
+log_gpu_use = true              # add lines to GPU jobs that log GPU use (job_usage reads it)
 """
 
 
@@ -52,6 +53,7 @@ class Limits:
     max_jobs_in_queue: int = 10
     qos: list[str] = field(default_factory=lambda: ["normal"])
     cancel: str = "submitted-here"
+    log_gpu_use: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -95,6 +97,8 @@ def load_limits(path: Path | None = None) -> Limits:
             raise ValueError(f"{path}: submit.{key} must be a whole number")
         if want is list and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
             raise ValueError(f"{path}: submit.{key} must be a list of names")
+        if want is bool and not isinstance(value, bool):
+            raise ValueError(f"{path}: submit.{key} must be true or false")
         if want is str and not isinstance(value, str):
             raise ValueError(f"{path}: submit.{key} must be text")
         setattr(lim, key, value)
