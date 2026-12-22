@@ -12,11 +12,27 @@ import re
 
 # Cores per node TRUBA accepts (myquota tip; job_submit.lua enforces it).
 CORES_PER_NODE = {"hamsi": {56}, "orfoz": {56, 112}, "barbun": {20, 40}}
+# GPU partitions: TRUBA's submit check wants exactly this many cores per GPU on
+# each node, and counts GPUs only from --gres=gpu:N or --gpus-per-node=N
+# (--gpus and --gpus-per-task are refused as "no GPU request"). The GPUs have no
+# type name: --gres=gpu:v100:1 matches no node. debug has akya and barbun-cuda
+# nodes too, with no cores-per-GPU rule. All checked with sbatch --test-only on
+# 2026-12-22.
 CPUS_PER_GPU = {"akya-cuda": 10, "barbun-cuda": 20}
 GPUS_PER_NODE = {"akya-cuda": 4, "barbun-cuda": 2}
-# Configured memory per node in MB (TRUBA_cluster_reference.md, section 1).
+MAX_GPUS_PER_NODE = max(GPUS_PER_NODE.values())
+CPU_ONLY_PARTITIONS = {"hamsi", "orfoz", "barbun", "smp"}
+OTHER_GPU_OPTIONS = ("gpus", "gpus-per-task", "gpus-per-socket")
+# Cores and configured memory (MB) per node (sinfo; TRUBA_cluster_reference.md).
+NODE_CORES = {"hamsi": 56, "orfoz": 112, "barbun": 40, "akya-cuda": 40,
+              "barbun-cuda": 40, "smp": 224}
 NODE_MEM_MB = {"hamsi": 191551, "orfoz": 256000, "barbun": 384000,
-               "akya-cuda": 384000, "barbun-cuda": 384000}
+               "akya-cuda": 384000, "barbun-cuda": 384000, "smp": 4127980}
+# The most memory a core gets (MaxMemPerCPU). A job asking for more per core is
+# given more cores per task until it fits, after TRUBA's submit check, and is
+# charged for them (seen with held jobs on 2026-12-22).
+MAX_MEM_PER_CPU_MB = {"hamsi": 3401, "orfoz": 2170, "barbun": 9500, "smp": 17000,
+                      "debug": 2170, "akya-cuda": 9500, "barbun-cuda": 9500}
 MAX_WALLTIME_S = 3 * 86400
 DEBUG_MAX_WALLTIME_S = 4 * 3600
 ARF_ACC_PARTITIONS = {"kolyoz-cuda", "palamut-cuda"}
@@ -117,17 +133,25 @@ def memory_mb(value: str) -> int | None:
     return {"K": n // 1024, "M": n, "G": n * 1024, "T": n * 1024 * 1024}[unit]
 
 
+def gres_gpu(opts: dict[str, str]) -> str | None:
+    """The gpu item of --gres, e.g. gpu:2 or gpu:v100:1."""
+    for item in opts.get("gres", "").split(","):
+        if item == "gpu" or item.startswith("gpu:"):
+            return item
+    return None
+
+
 def gpu_count(opts: dict[str, str]) -> int | None:
-    """GPUs per node from --gres=gpu[:type]:N or --gpus-per-node."""
+    """GPUs per node from --gres=gpu[:type]:N or --gpus-per-node, the two forms
+    TRUBA's submit check counts."""
     if "gpus-per-node" in opts:
         m = re.search(r"(\d+)$", opts["gpus-per-node"])
         return int(m.group(1)) if m else None
-    gres = opts.get("gres", "")
-    for item in gres.split(","):
-        if item.startswith("gpu"):
-            m = re.search(r":(\d+)$", item)
-            return int(m.group(1)) if m else 1
-    return None
+    item = gres_gpu(opts)
+    if item is None:
+        return None
+    m = re.search(r":(\d+)$", item)
+    return int(m.group(1)) if m else 1
 
 
 def _int(value: str | None) -> int | None:
@@ -138,6 +162,11 @@ def _int(value: str | None) -> int | None:
 
 
 def cpus_per_node(opts: dict[str, str]) -> int | None:
+    """Cores per node as TRUBA's submit check counts them: tasks times
+    --cpus-per-task. Nothing given means Slurm's default, one core, even with
+    --exclusive; --cpus-per-gpu is not counted."""
+    if not {"ntasks", "ntasks-per-node", "cpus-per-task"} & set(opts):
+        return 1
     cpt = _int(opts.get("cpus-per-task")) or 1
     tpn = _int(opts.get("ntasks-per-node"))
     if tpn is not None:
@@ -148,6 +177,35 @@ def cpus_per_node(opts: dict[str, str]) -> int | None:
         return n // nodes * cpt
     if n is None and tpn is None and "cpus-per-task" in opts:
         return cpt
+    return None
+
+
+def cores_after_memory(opts: dict[str, str], partition: str | None,
+                       cpn: int | None) -> int | None:
+    """Cores per node Slurm gives when the memory asked for is more than the
+    partition's MaxMemPerCPU allows; None when it leaves the request alone.
+
+    --mem: cores per task go up to ceil(ceil(mem / max) / tasks per node).
+    --mem-per-cpu: cores per task are multiplied by ceil(per-core / max).
+    """
+    limit = MAX_MEM_PER_CPU_MB.get(partition or "")
+    if not limit or not cpn:
+        return None
+    cpt = _int(opts.get("cpus-per-task")) or 1
+    tasks = max(1, cpn // cpt)
+    if "mem" in opts:
+        mem = memory_mb(opts["mem"])
+        if not mem:          # unreadable, or --mem=0: all of the node's memory
+            return None
+        need = -(-mem // limit)
+        if need <= cpn:
+            return None
+        return tasks * max(cpt, -(-need // tasks))
+    if "mem-per-cpu" in opts:
+        per = memory_mb(opts["mem-per-cpu"])
+        if not per or per <= limit:
+            return None
+        return cpn * -(-per // limit)
     return None
 
 
@@ -192,8 +250,27 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
         problems.append(f"{one} accepts only {allowed} cores per node; this script asks for "
                         f"{cpn}. Single-core jobs and quick tests belong on the debug partition.")
     gpus = gpu_count(opts)
+    other_gpu = [k for k in OTHER_GPU_OPTIONS if k in opts]
+    item = gres_gpu(opts)
+    if item and not re.fullmatch(r"gpu(:\d+)?", item):
+        problems.append(f"TRUBA's GPUs have no type name, so --gres={item} matches no node. "
+                        f"Write --gres=gpu:{gpus or 1}.")
+    if "cpus-per-gpu" in opts:
+        notes.append("TRUBA's submit check counts cores from --ntasks-per-node, --ntasks "
+                     "and --cpus-per-task, not from --cpus-per-gpu.")
+    if one in CPU_ONLY_PARTITIONS and (gpus is not None or other_gpu):
+        problems.append(f"{one} has no GPUs. GPU jobs go to akya-cuda (10 cores per GPU) or "
+                        "barbun-cuda (20 cores per GPU), or to debug for tests of up to "
+                        "4 hours.")
+    if one == "debug" and gpus is not None and gpus > MAX_GPUS_PER_NODE:
+        problems.append(f"debug's GPU nodes have at most {MAX_GPUS_PER_NODE} GPUs each; "
+                        f"{gpus} per node can never fit.")
     if one in CPUS_PER_GPU:
-        if gpus is None:
+        if gpus is None and other_gpu:
+            problems.append(f"TRUBA counts GPUs only from --gres=gpu:N or --gpus-per-node=N "
+                            f"and refuses --{other_gpu[0]} on {one} as a job with no GPU "
+                            f"request. Write --gres=gpu:N.")
+        elif gpus is None:
             problems.append(f"{one} is a GPU partition but no GPU is requested "
                             "(--gres=gpu:N).")
         else:
@@ -223,6 +300,25 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
                             "and it is not extended. Write checkpoints and chain jobs with "
                             "--dependency=afterany:JOBID.")
 
+    after = cores_after_memory(opts, one, cpn)
+    if after is not None and cpn is not None:
+        limit = MAX_MEM_PER_CPU_MB[one or ""]
+        if one in NODE_CORES and after > NODE_CORES[one]:
+            problems.append(f"{one} gives at most {limit} MB per core, so Slurm raises this "
+                            f"job to {after} cores per node for the memory it asks for; a "
+                            f"{one} node has {NODE_CORES[one]}, so it can never start. Ask "
+                            f"for less memory, or use the smp partition.")
+        else:
+            text = (f"{one} gives at most {limit} MB per core. For the memory it asks for, "
+                    f"Slurm gives this job {after} cores per node instead of {cpn}, after "
+                    f"TRUBA's submit check, and the core-hours are charged for {after}.")
+            if one in CPUS_PER_GPU and gpus:
+                text += (f" On {one} that also breaks the {CPUS_PER_GPU[one]} cores per "
+                         f"GPU: the extra cores leave the node's other GPUs without cores. "
+                         f"{gpus} GPU(s) come with at most {cpn * limit // 1024} GB; for "
+                         "more, ask for more GPUs and cores together.")
+            warnings.append(text)
+
     if one in NODE_MEM_MB:
         mem = None
         if "mem" in opts:
@@ -240,6 +336,7 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
                         "elsewhere.")
 
     return {"directives": opts, "cpus_per_node": cpn, "gpus_per_node": gpus,
+            "cpus_per_node_after_memory": after,
             "problems": problems, "warnings": warnings, "notes": notes}
 
 
@@ -264,14 +361,20 @@ PENDING_REASONS = {
     "DependencyNeverSatisfied": "The job it depends on ended in a way that can never satisfy "
                                 "the dependency. It will not start: cancel it.",
     "BeginTime": "Waiting for the start time set with --begin.",
-    "JobHeldUser": "Held by you. Release it with: scontrol release JOBID",
+    "JobHeldUser": "Held by you (sbatch --hold or scontrol hold). On TRUBA, scontrol "
+                   "release is refused at the moment: TRUBA's submit check takes it for an "
+                   "interactive job without a time limit (seen 2026-12-22). Cancel it with "
+                   "scancel JOBID and submit it again without --hold, or ask "
+                   "trubadestek@tubitak.gov.tr to release it.",
     "JobHeldAdmin": "Held by the administrators. Ask trubadestek@tubitak.gov.tr why.",
     "ReqNodeNotAvail": "A node the job can use is down, drained or reserved (often for "
                        "maintenance). The reason lists the nodes; it starts when they "
                        "return.",
     "PartitionTimeLimit": "The time limit is longer than the partition allows. It will not "
                           "start: lower it with scontrol update JobId=JOBID "
-                          "TimeLimit=HH:MM:SS.",
+                          "TimeLimit=HH:MM:SS. On TRUBA scontrol then prints an error about "
+                          "interactive jobs, but the change is made: squeue -j JOBID "
+                          "-o %l shows the new limit.",
     "PartitionNodeLimit": "It asks for more nodes than the partition allows. It will not "
                           "start as it is.",
     "PartitionDown": "The partition is down. It starts when the partition returns.",
@@ -279,8 +382,10 @@ PENDING_REASONS = {
     "Reservation": "Waiting for the reservation it asked for.",
     "None": "Just submitted: the scheduler has not looked at it yet.",
     "launch failed requeued held": "The job failed to start on its node and was held. Check "
-                                   "sacct -j JOBID --format=JobID,State,NodeList, then release "
-                                   "it (scontrol release JOBID) or submit it again.",
+                                   "sacct -j JOBID --format=JobID,State,NodeList. scontrol "
+                                   "release is refused on TRUBA at the moment: cancel it "
+                                   "(scancel JOBID) and submit it again, or ask "
+                                   "trubadestek@tubitak.gov.tr to release it.",
 }
 
 

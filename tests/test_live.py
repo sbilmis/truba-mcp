@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from mcp import Client, StdioServerParameters
 
+from test_rules import GPU_CASES, MEMORY_CASES
 from truba_mcp import rules, server
 from truba_mcp.remote import Remote, RemoteError
 
@@ -149,6 +150,8 @@ def test_partitions_are_consistent():
     assert parts["debug"]["time_limit"] == "4:00:00"
     for name in ("hamsi", "orfoz", "barbun"):
         assert rules.walltime_seconds(parts[name]["time_limit"]) == rules.MAX_WALLTIME_S
+    for name, mb in rules.MAX_MEM_PER_CPU_MB.items():
+        assert parts[name]["max_mem_per_cpu_mb"] == str(mb), name
 
 
 def test_find_module():
@@ -355,7 +358,8 @@ def test_the_installed_command_over_stdio():
 # QOS normal Slurm estimates days for most partitions, but small short jobs often
 # start in gaps much sooner. The tests wait TRUBA_LIVE_RUN_WAIT minutes (default
 # 10) for them to start; a partition whose job has not started by then is skipped,
-# with Slurm's reason, and the job is cancelled.
+# with Slurm's reason, and the job is cancelled. TRUBA_LIVE_RUN_PARTITIONS (a
+# comma-separated list) runs on those partitions only.
 
 needs_jobs = pytest.mark.skipif(os.environ.get("TRUBA_LIVE_JOBS") != "1",
                                 reason="submits real jobs: set TRUBA_LIVE_JOBS=1")
@@ -366,6 +370,8 @@ RUN_WAIT_S = 60 * float(os.environ.get("TRUBA_LIVE_RUN_WAIT", "10"))
 # The partitions arf-ui1 to arf-ui5 show a regular user (kolyoz-cuda and
 # palamut-cuda are on ARF-ACC).
 PARTITIONS = ["debug", "hamsi", "orfoz", "barbun", "smp", "akya-cuda", "barbun-cuda"]
+RUN_PARTITIONS = [p for p in os.environ.get("TRUBA_LIVE_RUN_PARTITIONS", "").split(",")
+                  if p.strip()] or PARTITIONS
 GPU_PARTITIONS = set(rules.GPUS_PER_NODE)
 
 
@@ -457,7 +463,7 @@ def test_real_jobs_in_my_jobs(test_jobs):
         assert j["gres"] == ("gres:gpu:1" if p in GPU_PARTITIONS else "N/A"), j
         assert j["work_dir"].endswith("/truba-mcp-tests"), j
         assert j["reason"] == "JobHeldUser", j
-        assert j["reason_explained"].endswith(f"scontrol release {j['job_id']}"), j
+        assert f"scancel {j['job_id']} " in j["reason_explained"], j
     begin = jobs[test_jobs["begin"]]
     assert begin["reason"] == "BeginTime" and begin["start_time"] != "N/A"
     assert jobs[test_jobs["queue"]]["state"] in ("PENDING", "RUNNING")
@@ -534,12 +540,58 @@ def test_cancelled_jobs_reach_job_history(test_jobs):
     assert j["JobState"] == "CANCELLED"
 
 
+@pytest.mark.parametrize("directives, accepted", GPU_CASES,
+                         ids=[" ".join(d) for d, _ in GPU_CASES])
+def test_gpu_requests_agree_with_truba(directives, accepted):
+    # Read-only (sbatch --test-only): TRUBA's verdict on the GPU cases the rules
+    # module is tested with offline.
+    r = ok("check_job_script", {"script": job(*directives, "-t 00:10:00")})
+    verdict = f"TRUBA said: {r['sbatch_test_only_output']!r}; local problems: {r['problems']}"
+    assert r["accepted"] is accepted, verdict
+    assert (r["problems"] == []) is accepted, verdict
+
+
+@needs_jobs
+def test_memory_raises_the_cores_as_the_rules_say(test_dir):
+    # Held jobs (they never start): the cores Slurm sets for memory above
+    # MaxMemPerCPU, against cores_after_memory.
+    cases = [(d, c) for d, c in MEMORY_CASES if c is not None]
+    ids = submit([f"echo m{i}=$(sbatch --parsable --hold -J mcp-test-mem -t 00:03:00 "
+                  f"-o /dev/null {' '.join(d)} --wrap='sleep 5' 2>&1)"
+                  for i, (d, _) in enumerate(cases)])
+    try:
+        for i, (d, cores) in enumerate(cases):
+            j = ok("job_details", {"job_id": ids[f"m{i}"]})["jobs"][0]
+            got = int(j["NumTasks"]) * int(j["CPUs/Task"])
+            assert got == cores, (d, j["NumTasks"], j["CPUs/Task"], j.get("MinCPUsNode"))
+            lint = rules.check_script(job(*d, "-t 00:03:00"))
+            assert lint["cpus_per_node_after_memory"] == got, d
+    finally:
+        sh("scancel " + " ".join(ids.values()) + " 2>/dev/null; true")
+
+
+@needs_jobs
+def test_held_job_cannot_be_released_but_its_time_limit_can_change(test_dir):
+    # TRUBA's submit check refuses scontrol release from users (2026-12-22); the
+    # JobHeldUser explanation says so. When this test fails because release
+    # works, update that explanation and the tutorial.
+    jid = submit(["echo h=$(sbatch --parsable --hold -J mcp-test-release job-debug.sh 2>&1)"])["h"]
+    try:
+        out = sh(f"scontrol update JobId={jid} TimeLimit=00:02:00 2>&1; "
+                 f"squeue -h -j {jid} -o '%l'; scontrol release {jid} 2>&1; "
+                 f"sleep 2; squeue -h -j {jid} -o '%T %r'")
+        assert "2:00" in out, out
+        assert "PENDING JobHeldUser" in out and "time limit" in out, out
+    finally:
+        sh(f"scancel {jid} 2>/dev/null; true")
+
+
 @pytest.fixture(scope="module")
 def run_jobs(test_dir):
     ids: dict[str, str] = {}
     try:
         ids = submit([f"echo {p}=$(sbatch --parsable -J mcp-test-run job-{p}.sh 2>&1)"
-                      for p in PARTITIONS])
+                      for p in RUN_PARTITIONS])
         mine = set(ids.values())
         deadline = time.time() + RUN_WAIT_S
         while True:
@@ -552,7 +604,7 @@ def run_jobs(test_dir):
             # Jobs that started run about a minute, three at most.
             if time.time() > deadline + 240 or (not active and time.time() > deadline):
                 break
-            time.sleep(15)
+            time.sleep(30)
         time.sleep(5)
         yield ids
     finally:
@@ -563,6 +615,8 @@ def run_jobs(test_dir):
 @needs_runs
 @pytest.mark.parametrize("partition", PARTITIONS)
 def test_a_job_runs_on_every_partition(run_jobs, test_dir, partition):
+    if partition not in run_jobs:
+        pytest.skip("not in TRUBA_LIVE_RUN_PARTITIONS")
     jid = run_jobs[partition]
     hist = {j["job_id"]: j for j in ok("job_history", {"days": 1, "max_jobs": 500})["jobs"]}
     j = hist.get(jid)

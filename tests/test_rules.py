@@ -78,7 +78,7 @@ def test_explain_reason():
     assert "cores" in rules.explain_reason("AssocGrpCpuLimit")
     assert rules.explain_reason("ReqNodeNotAvail, UnavailableNodes:hamsi3")
     assert rules.explain_reason("SomethingNew") is None
-    assert rules.explain_reason("JobHeldUser", "7272367").endswith("scontrol release 7272367")
+    assert "scancel 7272367 " in rules.explain_reason("JobHeldUser", "7272367")
 
 
 def test_exact_node_count_required_on_node_partitions():
@@ -99,3 +99,86 @@ def test_no_partition_means_orfoz():
     assert any("exact node count" in p for p in r["problems"])
     r = rules.check_script(script("-N 1", "--ntasks-per-node=100", "-t 1:00:00"))
     assert any("orfoz accepts only 56 or 112" in p for p in r["problems"])
+
+
+# GPU requests: each case below was checked against TRUBA's own verdict with
+# sbatch --test-only on 2026-12-22 (True: accepted).
+GPU_CASES = [
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=40", "--gres=gpu:4"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=1", "--cpus-per-task=10", "--gres=gpu:1"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=2", "--cpus-per-task=5", "--gres=gpu:1"], True),
+    (["-p akya-cuda", "-N 1", "-c 10", "--gres=gpu:1"], True),
+    (["-p akya-cuda", "-N 2", "-n 20", "--gres=gpu:1"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=20", "--gpus-per-node=2"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1", "--exclusive"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1", "--cpus-per-gpu=10"], True),
+    (["-p barbun-cuda", "-N 1", "-c 20", "--gres=gpu:1"], True),
+    (["-p debug", "-n 1", "--gres=gpu:1"], True),
+    (["-p debug", "-N 1", "--ntasks-per-node=5", "--gres=gpu:1"], True),
+    (["-p debug", "-N 1", "--ntasks-per-node=40", "--gres=gpu:4"], True),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=5", "--gres=gpu:1"], False),
+    (["-p akya-cuda", "-N 1", "-n 1", "--gres=gpu:1"], False),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=40", "--gres=gpu:1"], False),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:2"], False),
+    (["-p akya-cuda", "-N 1", "--gres=gpu:1"], False),                  # 1 core by default
+    (["-p akya-cuda", "-N 1", "--exclusive", "--gres=gpu:1"], False),
+    (["-p akya-cuda", "-N 1", "--cpus-per-gpu=10", "--gres=gpu:1"], False),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gpus=1"], False),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gpus-per-task=1"], False),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:v100:1"], False),
+    (["-p barbun-cuda", "-N 1", "--ntasks-per-node=20", "--gres=gpu:2"], False),
+    (["-p barbun-cuda", "-N 1", "--ntasks-per-node=60", "--gres=gpu:3"], False),
+    (["-p barbun-cuda", "-N 1", "--ntasks-per-node=20", "--gpus=1"], False),
+    (["-p debug", "-n 1", "--gres=gpu:5"], False),
+    (["-p hamsi", "-N 1", "--ntasks-per-node=56", "--gres=gpu:1"], False),
+    (["-p orfoz", "-N 1", "--ntasks-per-node=56", "--gres=gpu:1"], False),
+    (["-p smp", "-n 1", "--gres=gpu:1"], False),
+    (["-N 1", "--ntasks-per-node=112", "--gres=gpu:1"], False),         # default orfoz
+    (["-p hamsi", "-N 1"], False),                                      # 1 core by default
+    (["-p hamsi", "-N 1", "--exclusive"], False),
+]
+
+
+def test_gpu_requests_agree_with_truba():
+    for directives, accepted in GPU_CASES:
+        r = rules.check_script(script(*directives, "-t 00:10:00"))
+        assert (r["problems"] == []) is accepted, (directives, r["problems"])
+
+
+def test_gpu_messages_name_the_fix():
+    def problems(*d):
+        return " ".join(rules.check_script(script(*d, "-t 1:00:00"))["problems"])
+    assert "--gres=gpu:1" in problems("-p akya-cuda", "-N 1", "--ntasks-per-node=10",
+                                      "--gres=gpu:v100:1")
+    assert "refuses --gpus " in problems("-p akya-cuda", "-N 1", "--ntasks-per-node=10",
+                                         "--gpus=1")
+    assert "hamsi has no GPUs" in problems("-p hamsi", "-N 1", "--ntasks-per-node=56",
+                                           "--gpus=1")
+    r = rules.check_script(script("-p akya-cuda", "-N 1", "--cpus-per-gpu=10", "--gres=gpu:1"))
+    assert r["cpus_per_node"] == 1 and any("--cpus-per-gpu" in n for n in r["notes"])
+
+
+# Memory above MaxMemPerCPU: the cores Slurm gave held jobs on 2026-12-22
+# (NumTasks x CPUs/Task in scontrol show job).
+MEMORY_CASES = [
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1", "--mem=200G"], 30),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1", "--mem-per-cpu=12000"], 20),
+    (["-p orfoz", "-N 1", "--ntasks-per-node=56", "--mem=200G"], 112),
+    (["-p barbun-cuda", "-N 1", "--ntasks-per-node=20", "--gres=gpu:1", "--mem=300G"], 40),
+    (["-p orfoz", "-N 1", "--ntasks-per-node=112", "--mem=250G"], 224),
+    (["-p hamsi", "-N 1", "--ntasks-per-node=56", "--mem=185G"], None),
+    (["-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1", "--mem=90G"], None),
+    (["-p orfoz", "-N 1", "--ntasks-per-node=56", "--mem=0"], None),
+]
+
+
+def test_memory_per_core_raises_the_cores():
+    for directives, cores in MEMORY_CASES:
+        r = rules.check_script(script(*directives, "-t 1:00:00"))
+        assert r["cpus_per_node_after_memory"] == cores, directives
+    r = rules.check_script(script(*MEMORY_CASES[0][0], "-t 1:00:00"))
+    assert r["problems"] == [] and "30 cores per node instead of 10" in r["warnings"][0]
+    assert "at most 92 GB" in r["warnings"][0]
+    r = rules.check_script(script(*MEMORY_CASES[4][0], "-t 1:00:00"))
+    assert any("can never start" in p for p in r["problems"])

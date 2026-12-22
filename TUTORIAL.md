@@ -143,7 +143,45 @@ Check it again. Now the answer is "accepted", with Slurm's estimate of when
 the job would start and the latest time it would end. The estimate is Slurm's
 guess for the queue as it is now: it changes as other jobs come and go. Small,
 short jobs can start much sooner than estimated, because Slurm fits them into
-gaps in the schedule.
+gaps in the schedule. On 2026-12-22 one-minute test jobs started within a
+minute on five of the seven partitions, against estimates of days to weeks.
+
+### GPU jobs: cores and GPUs go together
+
+On the GPU partitions TRUBA checks the cores and the GPUs of a job together:
+
+| Partition | GPUs per node | Cores for each GPU | Accepted per node |
+| --- | --- | --- | --- |
+| akya-cuda | 4 | exactly 10 | 1 GPU + 10 cores, 2 + 20, 3 + 30, 4 + 40 |
+| barbun-cuda | 2 | exactly 20 | 1 GPU + 20 cores, 2 + 40 |
+| debug (has GPU nodes too) | up to 4 | any | for tests of up to 4 hours |
+
+```bash
+#!/bin/bash
+#SBATCH -p akya-cuda
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=10     # or: -n 1 with -c 10
+#SBATCH --gres=gpu:1
+#SBATCH -t 1-00:00:00
+```
+
+Things that look right but are refused:
+
+* `--gpus=1` or `--gpus-per-task=1`: TRUBA counts GPUs only from
+  `--gres=gpu:N` or `--gpus-per-node=N`, and treats the job as having no GPU.
+* `--gres=gpu:v100:1`: TRUBA's GPUs have no type name; write `--gres=gpu:1`.
+* `--cpus-per-gpu=10` on its own: TRUBA does not count it; the job has one
+  core. Ask for the cores with `--ntasks-per-node` or `-c`.
+* A GPU on hamsi, orfoz, barbun or smp: they have no GPUs.
+
+Watch the memory too. Each core comes with at most 9500 MB on the GPU
+partitions, so 1 GPU comes with at most about 92 GB on akya-cuda (10 cores)
+and 185 GB on barbun-cuda (20 cores). A job that
+asks for more (`--mem=200G`) is accepted, but Slurm then gives it more cores,
+30 instead of 10, and charges for them; the node's other GPUs are left without
+cores. If you need more memory, ask for more GPUs and cores together.
+`check_job_script` warns about this and says how many cores the job would get.
+The same holds on the other partitions, with their own memory per core.
 
 When you are happy, submit it yourself from a TRUBA terminal:
 
@@ -166,7 +204,9 @@ You get the reason in plain words, for example:
 
 * *Priority*: waiting for its turn; higher-priority jobs are ahead.
 * *Resources*: next in line, but the nodes it asked for are not free yet.
-* *JobHeldUser*: held by you. Release it with `scontrol release 1234567`.
+* *JobHeldUser*: held by you (`sbatch --hold`). At the moment TRUBA refuses
+  `scontrol release` from users, so cancel it (`scancel 1234567`) and submit
+  it again without `--hold`.
 * An account limit (*AssocGrp...*): your account has reached one of its
   limits, such as the cores it may use at once. Ask about your quota to see
   which one.

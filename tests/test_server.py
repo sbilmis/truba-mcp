@@ -148,7 +148,7 @@ def test_why_pending_for_a_held_gpu_job(local):
     assert not r.is_error, r.content
     sc = r.structured_content
     assert (sc["jobs"][0]["gres"], sc["jobs"][0]["priority"]) == ("gres:gpu:1", "0")
-    assert sc["jobs"][0]["reason_explained"].endswith("scontrol release 888")
+    assert "scancel 888 " in sc["jobs"][0]["reason_explained"]
     assert "held job" in sc["priority_components"] and "Unable" not in sc["priority_components"]
 
 
