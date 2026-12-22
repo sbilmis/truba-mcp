@@ -1,11 +1,13 @@
 """Live tests against a TRUBA login node. Read-only, nothing is submitted, unless
-TRUBA_LIVE_JOBS=1 is also set: then a few tiny jobs are submitted and cancelled
-(see "real jobs" at the end).
+TRUBA_LIVE_JOBS=1 is also set: then a held job on every partition and two small
+debug jobs are submitted and cancelled. TRUBA_LIVE_RUNS=1 also runs a job of
+about a minute on every partition (see "real jobs" at the end).
 
 Skipped unless TRUBA_LIVE=1. They run as the account TRUBA_HOST logs in to,
 which must be a normal user (the server refuses root anyway):
 
     TRUBA_LIVE=1 TRUBA_HOST=USERNAME@172.16.6.11 uv run pytest tests/test_live.py -v
+    TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 TRUBA_LIVE_RUNS=1 TRUBA_HOST=... uv run pytest tests/test_live.py -v -rs
 
 Estimates use QOS "normal" (TRUBA_DEFAULT_QOS), what a regular user gets.
 The TRUBA VPN must be connected on this machine, and only on this machine.
@@ -342,41 +344,101 @@ def test_the_installed_command_over_stdio():
     assert len(tools) == 13 and not r.is_error
 
 
-# --- real jobs: submitted, then cancelled -----------------------------------------
-# Only with TRUBA_LIVE_JOBS=1. Three tiny jobs (1 core, 5 minutes, `sleep 60`) on
-# the debug partition with QOS normal, in /arf/scratch/USERNAME/truba-mcp-tests:
-# one held, one that may begin only in an hour, one waiting its turn. They are
-# cancelled by job ID, so none should start; if the last one does, it sleeps 60 s
-# on one core.
+# --- real jobs, on every partition a regular user can use ------------------------
+# TRUBA_LIVE_JOBS=1: on each partition, the smallest job TRUBA accepts, submitted
+# held (a held job never starts), plus two on debug: one that may begin only in an
+# hour and one waiting its turn (it may start: 1 core, about a minute). QOS normal,
+# in /arf/scratch/USERNAME/truba-mcp-tests; all are cancelled by job ID.
+#
+# TRUBA_LIVE_RUNS=1: the same jobs run once on each partition, about a minute each
+# (56 cores at most, one GPU on the GPU partitions; about 3 core-hours in all). At
+# QOS normal Slurm estimates days for most partitions, but small short jobs often
+# start in gaps much sooner. The tests wait TRUBA_LIVE_RUN_WAIT minutes (default
+# 10) for them to start; a partition whose job has not started by then is skipped,
+# with Slurm's reason, and the job is cancelled.
 
 needs_jobs = pytest.mark.skipif(os.environ.get("TRUBA_LIVE_JOBS") != "1",
                                 reason="submits real jobs: set TRUBA_LIVE_JOBS=1")
+needs_runs = pytest.mark.skipif(os.environ.get("TRUBA_LIVE_RUNS") != "1",
+                                reason="runs real jobs on every partition: set TRUBA_LIVE_RUNS=1")
+RUN_WAIT_S = 60 * float(os.environ.get("TRUBA_LIVE_RUN_WAIT", "10"))
 
-SUBMIT = r'''d=/arf/scratch/$(id -un)/truba-mcp-tests
-mkdir -p "$d" && cd "$d" || exit 1
-cat > job.sh <<'JOB'
-#!/bin/bash
-#SBATCH -J mcp-test
-#SBATCH -p debug
-#SBATCH -n 1
-#SBATCH -t 00:05:00
-#SBATCH --qos=normal
-#SBATCH -o slurm-%j.out
-echo "truba-mcp test job $SLURM_JOB_ID on $(hostname)"
-sleep 60
-JOB
-echo held=$(sbatch --parsable --hold -J mcp-test-held job.sh)
-echo begin=$(sbatch --parsable --begin=now+1hour -J mcp-test-begin job.sh)
-echo queue=$(sbatch --parsable -J mcp-test-queue job.sh)
+# The partitions arf-ui1 to arf-ui5 show a regular user (kolyoz-cuda and
+# palamut-cuda are on ARF-ACC).
+PARTITIONS = ["debug", "hamsi", "orfoz", "barbun", "smp", "akya-cuda", "barbun-cuda"]
+GPU_PARTITIONS = set(rules.GPUS_PER_NODE)
+
+
+def smallest(partition: str) -> tuple[list[str], int]:
+    """The smallest job TRUBA accepts on a partition, from the rules module (so
+    a real submission checks those rules too): its #SBATCH lines and cores."""
+    if partition in rules.CPUS_PER_GPU:
+        n = rules.CPUS_PER_GPU[partition]
+        return ["-N 1", f"--ntasks-per-node={n}", "--gres=gpu:1"], n
+    if partition in rules.CORES_PER_NODE:
+        n = min(rules.CORES_PER_NODE[partition])
+        return ["-N 1", f"--ntasks-per-node={n}"], n
+    return ["-n 1"], 1
+
+
+def cores(partition: str) -> str:
+    return str(smallest(partition)[1])
+
+
+WORK = r'''echo "truba-mcp test job $SLURM_JOB_ID: partition $SLURM_JOB_PARTITION, node $SLURMD_NODENAME, $SLURM_NTASKS tasks, GPUs ${CUDA_VISIBLE_DEVICES:-none}"
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then nvidia-smi -L; fi
+end=$((SECONDS + 20)); while [ $SECONDS -lt $end ]; do :; done
+sleep 40
+echo done
 '''
 
 
+def job_script(partition: str) -> str:
+    lines = ["#!/bin/bash", "#SBATCH -J mcp-test", f"#SBATCH -p {partition}",
+             *(f"#SBATCH {d}" for d in smallest(partition)[0]),
+             "#SBATCH -t 00:03:00", "#SBATCH --qos=normal", "#SBATCH -o slurm-%j.out"]
+    return "\n".join(lines) + "\n" + WORK
+
+
+def submit(lines: list[str]) -> dict[str, str]:
+    """Run `echo KEY=$(sbatch --parsable ...)` lines in the test folder; the IDs."""
+    out = sh('cd "/arf/scratch/$(id -un)/truba-mcp-tests" || exit 1\n' + "\n".join(lines))
+    ids = {}
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        ids[key] = value.split(";")[0].strip()
+    bad = {k: v for k, v in ids.items() if not v.isdigit()}
+    good = [v for v in ids.values() if v.isdigit()]
+    if bad and good:
+        sh("scancel " + " ".join(good) + " 2>/dev/null; true")
+    assert ids and not bad, f"sbatch refused: {bad or out}"
+    return ids
+
+
+def test_every_partition_has_a_test_job():
+    # Read-only: when TRUBA adds or removes a partition, the job tests follow.
+    assert {p["partition"] for p in ok("partitions")["partitions"]} == set(PARTITIONS)
+
+
 @pytest.fixture(scope="module")
-def test_jobs():
-    out = sh(SUBMIT)
-    ids = {k: v for k, v in (w.split("=", 1) for w in out.split() if "=" in w) if v.isdigit()}
+def test_dir():
+    """Write job-PARTITION.sh for every partition into the test folder."""
+    files = "".join(f"cat > job-{p}.sh <<'JOB'\n{job_script(p)}JOB\n" for p in PARTITIONS)
+    d = sh('d=/arf/scratch/$(id -un)/truba-mcp-tests\nmkdir -p "$d" && cd "$d" || exit 1\n'
+           + files + 'echo "$d"').strip().splitlines()[-1]
+    assert d.endswith("/truba-mcp-tests"), d
+    return d
+
+
+@pytest.fixture(scope="module")
+def test_jobs(test_dir):
+    ids: dict[str, str] = {}
     try:
-        assert set(ids) == {"held", "begin", "queue"}, out
+        ids = submit([f"echo held-{p}=$(sbatch --parsable --hold -J mcp-test-held "
+                      f"job-{p}.sh 2>&1)" for p in PARTITIONS] +
+                     ["echo begin=$(sbatch --parsable --begin=now+1hour -J mcp-test-begin "
+                      "job-debug.sh 2>&1)",
+                      "echo queue=$(sbatch --parsable -J mcp-test-queue job-debug.sh 2>&1)"])
         time.sleep(3)
         yield ids
     finally:
@@ -388,13 +450,15 @@ def test_jobs():
 def test_real_jobs_in_my_jobs(test_jobs):
     jobs = {j["job_id"]: j for j in ok("my_jobs")["jobs"]}
     assert set(test_jobs.values()) <= set(jobs)
-    for jid in test_jobs.values():
-        j = jobs[jid]
-        assert (j["qos"], j["partition"], j["cpus"]) == ("normal", "debug", "1")
-        assert j["work_dir"].endswith("/truba-mcp-tests")
-    held, begin = jobs[test_jobs["held"]], jobs[test_jobs["begin"]]
-    assert held["reason"] == "JobHeldUser"
-    assert held["reason_explained"].endswith(f"scontrol release {test_jobs['held']}")
+    for p in PARTITIONS:
+        j = jobs[test_jobs[f"held-{p}"]]
+        assert (j["state"], j["partition"], j["qos"], j["cpus"], j["nodes"]) == (
+            "PENDING", p, "normal", cores(p), "1"), j
+        assert j["gres"] == ("gres:gpu:1" if p in GPU_PARTITIONS else "N/A"), j
+        assert j["work_dir"].endswith("/truba-mcp-tests"), j
+        assert j["reason"] == "JobHeldUser", j
+        assert j["reason_explained"].endswith(f"scontrol release {j['job_id']}"), j
+    begin = jobs[test_jobs["begin"]]
     assert begin["reason"] == "BeginTime" and begin["start_time"] != "N/A"
     assert jobs[test_jobs["queue"]]["state"] in ("PENDING", "RUNNING")
 
@@ -402,47 +466,117 @@ def test_real_jobs_in_my_jobs(test_jobs):
 @needs_jobs
 def test_real_jobs_in_why_pending(test_jobs):
     jobs = {j["job_id"]: j for j in ok("why_pending")["jobs"]}
-    assert {test_jobs["held"], test_jobs["begin"]} <= set(jobs)
+    assert {v for k, v in test_jobs.items() if k != "queue"} <= set(jobs)
     for j in jobs.values():
         assert "No TRUBA-specific explanation" not in j["reason_explained"], j
-    one = ok("why_pending", {"job_id": test_jobs["held"]})["jobs"]
-    assert [(j["reason"], j["priority"]) for j in one] == [("JobHeldUser", "0")]
+    for p in GPU_PARTITIONS:
+        assert jobs[test_jobs[f"held-{p}"]]["gres"] == "gres:gpu:1"
+    one = ok("why_pending", {"job_id": test_jobs["held-akya-cuda"]})
+    assert [(j["reason"], j["priority"]) for j in one["jobs"]] == [("JobHeldUser", "0")]
+    assert "held job" in one["priority_components"], one
 
 
 @needs_jobs
-def test_real_job_details_with_its_script(test_jobs):
-    jid = test_jobs["begin"]
+@pytest.mark.parametrize("partition", PARTITIONS)
+def test_real_job_details_with_its_script(test_jobs, partition):
+    jid = test_jobs[f"held-{partition}"]
     r = ok("job_details", {"job_id": jid, "include_script": True})
     j = r["jobs"][0]
-    assert (j["JobId"], j["JobState"], j["QOS"], j["Reason"]) == (jid, "PENDING", "normal",
-                                                                  "BeginTime")
+    assert (j["JobId"], j["JobState"], j["Partition"], j["QOS"], j["Reason"], j["NumCPUs"]) == (
+        jid, "PENDING", partition, "normal", "JobHeldUser", cores(partition)), j
+    assert (j.get("TresPerNode") == "gres:gpu:1") is (partition in GPU_PARTITIONS), j
     assert j["StdOut"].endswith(f"/truba-mcp-tests/slurm-{jid}.out")
-    assert "#SBATCH --qos=normal" in r["batch_script"] and "sleep 60" in r["batch_script"]
+    assert f"#SBATCH -p {partition}\n" in r["batch_script"]
 
 
 @needs_jobs
-def test_check_job_script_reads_the_submitted_file(test_jobs):
-    user = sh("id -un").strip()
-    r = ok("check_job_script", {"script_path": f"/arf/scratch/{user}/truba-mcp-tests/job.sh"})
-    assert r["accepted"] and r["problems"] == [] and r["qos_used"] == "normal"
-    assert r["estimate"]["partition"] == "debug"
+def test_job_waiting_for_its_begin_time(test_jobs):
+    j = ok("job_details", {"job_id": test_jobs["begin"]})["jobs"][0]
+    assert (j["JobState"], j["Reason"], j["Partition"]) == ("PENDING", "BeginTime", "debug")
+    eligible = datetime.fromisoformat(j["EligibleTime"]) - datetime.fromisoformat(j["SubmitTime"])
+    assert timedelta(minutes=59) <= eligible <= timedelta(minutes=61), j
+
+
+@needs_jobs
+@pytest.mark.parametrize("partition", PARTITIONS)
+def test_check_job_script_reads_the_submitted_file(test_dir, partition):
+    r = ok("check_job_script", {"script_path": f"{test_dir}/job-{partition}.sh"})
+    assert r["accepted"] and r["problems"] == [] and r["qos_used"] == "normal", r
+    assert (r["estimate"]["partition"], str(r["estimate"]["cpus"])) == (
+        partition, cores(partition)), r
 
 
 @needs_jobs
 def test_cancelled_jobs_reach_job_history(test_jobs):
-    # Runs last among the job tests: it cancels them.
-    ids = set(test_jobs.values())
+    # Runs last among the held-job tests: it cancels them. The debug job that
+    # waits its turn may have run and ended already.
+    queued = {j["job_id"] for j in ok("my_jobs")["jobs"]}
+    ids = {v for v in test_jobs.values() if v in queued}
+    assert set(test_jobs.values()) - ids <= {test_jobs["queue"]}
     sh("scancel " + " ".join(ids))
     seen: set[str] = set()
     for _ in range(12):
-        seen = {j["job_id"] for j in ok("job_history", {"days": 1, "state": "CANCELLED"})["jobs"]}
+        seen = {j["job_id"] for j in ok("job_history", {"days": 1, "state": "CANCELLED",
+                                                         "max_jobs": 500})["jobs"]}
         if ids <= seen:
             break
         time.sleep(5)
     assert ids <= seen, f"cancelled {ids}, job_history shows {seen}"
-    # Unfiltered history includes jobs cancelled before they became eligible.
-    assert ids <= {j["job_id"] for j in ok("job_history", {"days": 1})["jobs"]}
+    # Unfiltered history includes jobs cancelled before they became eligible;
+    # a job that never started was given no cores, but asked for some.
+    hist = {j["job_id"]: j for j in ok("job_history", {"days": 1, "max_jobs": 500})["jobs"]}
+    for p in PARTITIONS:
+        j = hist[test_jobs[f"held-{p}"]]
+        assert (j["partition"], j["cpus"], j["cpus_requested"]) == (p, "0", cores(p)), j
     assert not ids & {j["job_id"] for j in ok("my_jobs")["jobs"]
                       if j["state"] in ("PENDING", "RUNNING")}
-    j = ok("job_details", {"job_id": test_jobs["queue"]})["jobs"][0]
+    j = ok("job_details", {"job_id": test_jobs["held-debug"]})["jobs"][0]
     assert j["JobState"] == "CANCELLED"
+
+
+@pytest.fixture(scope="module")
+def run_jobs(test_dir):
+    ids: dict[str, str] = {}
+    try:
+        ids = submit([f"echo {p}=$(sbatch --parsable -J mcp-test-run job-{p}.sh 2>&1)"
+                      for p in PARTITIONS])
+        mine = set(ids.values())
+        deadline = time.time() + RUN_WAIT_S
+        while True:
+            queue = dict(line.split() for line in
+                         sh("squeue -h -u \"$(id -un)\" -o '%i %T'").splitlines() if line.strip())
+            waiting = [i for i in mine if queue.get(i) == "PENDING"]
+            active = [i for i in mine if i in queue and queue[i] != "PENDING"]
+            if not waiting and not active:
+                break
+            # Jobs that started run about a minute, three at most.
+            if time.time() > deadline + 240 or (not active and time.time() > deadline):
+                break
+            time.sleep(15)
+        time.sleep(5)
+        yield ids
+    finally:
+        if ids:
+            sh("scancel " + " ".join(ids.values()) + " 2>/dev/null; true")
+
+
+@needs_runs
+@pytest.mark.parametrize("partition", PARTITIONS)
+def test_a_job_runs_on_every_partition(run_jobs, test_dir, partition):
+    jid = run_jobs[partition]
+    hist = {j["job_id"]: j for j in ok("job_history", {"days": 1, "max_jobs": 500})["jobs"]}
+    j = hist.get(jid)
+    if j is None or j["state"] == "PENDING":
+        w = ok("why_pending", {"job_id": jid})["jobs"][0]
+        assert "No TRUBA-specific explanation" not in w["reason_explained"], w
+        pytest.skip(f"job {jid} did not start within {RUN_WAIT_S / 60:g} min "
+                    f"({w['reason']}; Slurm's estimate: {w['start_time']})")
+    assert (j["state"], j["exit_code"], j["partition"], j["cpus"]) == (
+        "COMPLETED", "0:0", partition, cores(partition)), j
+    eff = ok("job_efficiency", {"job_id": jid})["result"]
+    assert "State: COMPLETED" in eff and "CPU Efficiency" in eff, eff
+    out = ok("read_file", {"path": f"{test_dir}/slurm-{jid}.out"})["content"]
+    assert f"partition {partition}, node {j['node_list']}, {cores(partition)} tasks" in out, out
+    if partition in GPU_PARTITIONS:
+        assert "GPUs none" not in out and "GPU 0:" in out, out
+    assert out.rstrip().endswith("done"), out

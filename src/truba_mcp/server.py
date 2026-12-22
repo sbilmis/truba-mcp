@@ -242,7 +242,7 @@ async def quota(account: str | None = None) -> str:
     return out.strip()
 
 
-JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
+JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes", "gres",
               "time_used", "time_limit", "start_time", "submit_time", "reason",
               "node_list", "work_dir", "name"]
 
@@ -251,12 +251,14 @@ JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
 async def my_jobs(state: Literal["all", "pending", "running"] = "all") -> dict[str, Any]:
     """The user's jobs in the queue now (squeue), with reasons for waiting ones.
 
-    start_time of a pending job is Slurm's estimate; N/A is normal on TRUBA for
-    a job the scheduler has not reached yet (use check_job_script for an estimate).
+    gres is what the job asked for per node besides cores, e.g. gres:gpu:1 for
+    one GPU (N/A: nothing). start_time of a pending job is Slurm's estimate; N/A
+    is normal on TRUBA for a job the scheduler has not reached yet (use
+    check_job_script for an estimate).
     """
     flag = {"all": "", "pending": "-t PD", "running": "-t R"}[state]
     script = ('squeue -h -u "$(id -un)" ' + flag +
-              r" -o $'%i\t%T\t%P\t%a\t%q\t%C\t%D\t%M\t%l\t%S\t%V\t%r\t%N\t%Z\t%j'")
+              r" -o $'%i\t%T\t%P\t%a\t%q\t%C\t%D\t%b\t%M\t%l\t%S\t%V\t%r\t%N\t%Z\t%j'")
     out, err, rc = await _run(script)
     if rc != 0:
         raise _fail(err, "squeue failed")
@@ -294,7 +296,7 @@ async def job_details(job_id: str, include_script: bool = False) -> dict[str, An
     return result
 
 
-PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
+PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes", "gres",
                   "time_limit", "priority", "start_time", "submit_time", "reason", "name"]
 
 
@@ -312,7 +314,7 @@ async def why_pending(job_id: str | None = None) -> dict[str, Any]:
         args = ()
     script = f"""ids={ids_expr}
 [ -n "$ids" ] || exit 0
-squeue -h -j "$ids" -o $'%i\\t%T\\t%P\\t%a\\t%q\\t%C\\t%D\\t%l\\t%Q\\t%S\\t%V\\t%r\\t%j'
+squeue -h -j "$ids" -o $'%i\\t%T\\t%P\\t%a\\t%q\\t%C\\t%D\\t%b\\t%l\\t%Q\\t%S\\t%V\\t%r\\t%j'
 echo "@@SPRIO"
 sprio -l -j "$ids" 2>&1
 """
@@ -330,14 +332,24 @@ sprio -l -j "$ids" 2>&1
                                  "documentation for this reason code.")
         if j["state"] != "PENDING":
             j["note"] = f"This job is {j['state']}, not waiting."
-    result: dict[str, Any] = {"jobs": jobs, "priority_components": sec.get("SPRIO", "").strip()}
+    sprio = sec.get("SPRIO", "").strip()
+    # sprio lists only jobs the scheduler ranks; for none it prints its header
+    # alone, or "Unable to find jobs ..." when given several IDs.
+    if "Unable to find jobs" in sprio or len(sprio.splitlines()) <= 1:
+        sprio = "sprio lists none of these jobs"
+        if all(j["priority"] == "0" for j in jobs):
+            sprio += (": Slurm does not rank a held job (priority 0) until it is "
+                      "released")
+        sprio += "."
+    result: dict[str, Any] = {"jobs": jobs, "priority_components": sprio}
     if any(j["reason"].startswith("Assoc") for j in jobs):
         result["hint"] = ("An account limit holds at least one job: the quota tool shows the "
                           "limits and flags jobs too large to ever start.")
     return result
 
 
-HISTORY_FIELDS = ["job_id", "state", "partition", "account", "cpus", "submit", "start",
+HISTORY_FIELDS = ["job_id", "state", "partition", "account", "cpus", "cpus_requested",
+                  "submit", "start",
                   "end", "elapsed", "time_limit", "exit_code", "node_list", "name"]
 ALL_JOB_STATES = ("PENDING,RUNNING,SUSPENDED,COMPLETED,CANCELLED,FAILED,TIMEOUT,NODE_FAIL,"
                   "PREEMPTED,BOOT_FAIL,DEADLINE,OUT_OF_MEMORY,REQUEUED,RESIZING,REVOKED")
@@ -349,7 +361,8 @@ async def job_history(days: int = 7, max_jobs: int = 50,
     """The user's recent jobs from accounting (sacct), newest first.
 
     state filters by Slurm state, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY, COMPLETED,
-    CANCELLED.
+    CANCELLED. cpus is what the job was given (0 if it never started);
+    cpus_requested is what it asked for. TRUBA's accounting does not record GPUs.
     """
     if not 1 <= days <= 90:
         raise ToolError("days must be between 1 and 90.")
@@ -364,7 +377,7 @@ async def job_history(days: int = 7, max_jobs: int = 50,
     # -s, it leaves out jobs cancelled before they became eligible (held, --begin).
     script = (f'sacct -u "$(id -un)" -X -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
               f"-s {states} "
-              "-o JobID,State,Partition,Account,AllocCPUS,Submit,Start,End,Elapsed,"
+              "-o JobID,State,Partition,Account,AllocCPUS,ReqCPUS,Submit,Start,End,Elapsed,"
               "Timelimit,ExitCode,NodeList,JobName")
     out, err, rc = await _run(script, str(days))
     if rc != 0:

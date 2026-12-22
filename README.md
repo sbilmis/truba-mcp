@@ -29,10 +29,10 @@ official help, write to trubadestek@tubitak.gov.tr.
 | --- | --- | --- |
 | `check_connection` | Can the login node be reached, as whom, which account | `id`, `sacctmgr`, `sinfo -V` |
 | `quota` | Core-hours, cores at the same time, QOS limits, disk quota, held jobs | `myquota` (shipped with this server) |
-| `my_jobs` | Your jobs in the queue, with reasons explained | `squeue` |
+| `my_jobs` | Your jobs in the queue, with GPUs asked for and reasons explained | `squeue` |
 | `job_details` | Everything about one job, optionally its batch script | `scontrol show job`, `scontrol write batch_script` |
 | `why_pending` | Why a job waits, in plain words, with its priority components | `squeue`, `sprio` |
-| `job_history` | Recent jobs, filterable by state (FAILED, TIMEOUT, ...) | `sacct` |
+| `job_history` | Recent jobs, filterable by state (FAILED, TIMEOUT, ...); cores given and asked for | `sacct` |
 | `job_efficiency` | How well a finished job used its cores and memory | `seff` |
 | `partitions` | Partitions now: limits, idle and busy cores | `sinfo`, `scontrol show partition` |
 | `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted | `sbatch --test-only` |
@@ -79,3 +79,22 @@ uv sync
 uv run pytest           # no cluster needed: Slurm commands are stubbed
 uv run truba-mcp        # the server on stdio
 ```
+
+The live tests run against TRUBA, as the account in `TRUBA_HOST`, with the VPN
+connected. Each level adds to the one before:
+
+```bash
+export TRUBA_HOST=USERNAME@172.16.6.11
+TRUBA_LIVE=1 uv run pytest tests/test_live.py -rs            # read-only, nothing submitted
+TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 uv run pytest tests/test_live.py -rs
+TRUBA_LIVE=1 TRUBA_LIVE_JOBS=1 TRUBA_LIVE_RUNS=1 uv run pytest tests/test_live.py -rs
+```
+
+- `TRUBA_LIVE_JOBS=1` submits, on every partition, the smallest job TRUBA accepts,
+  held so it never starts, plus two small debug jobs, and cancels them all.
+- `TRUBA_LIVE_RUNS=1` runs that job for about a minute on every partition: about
+  3 core-hours of your allocation and 2 GPU-minutes. It waits `TRUBA_LIVE_RUN_WAIT`
+  minutes (default 10) for each to start; a job still waiting then is cancelled
+  and its partition skipped, with Slurm's reason.
+
+All test jobs use QOS normal and the folder `/arf/scratch/USERNAME/truba-mcp-tests`.

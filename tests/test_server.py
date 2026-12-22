@@ -25,16 +25,23 @@ STUBS = {
     "squeue": r"""#!/bin/sh
 case "$*" in
   *"-t PD -o %i"*) echo 777 ;;
-  *%Q*) printf '777\tPENDING\thamsi\tacct1\tnormal\t56\t1\t1-00:00:00\t1200\tN/A\t2026-12-21T10:00:00\tAssocGrpCpuLimit\twait job\n' ;;
-  *) printf '700\tRUNNING\torfoz\tacct1\tnormal\t112\t1\t1:00:00\t1-00:00:00\t2026-12-21T09:00:00\t2026-12-21T08:59:00\tNone\torfoz12\t/arf/scratch/tester/run\tmy job\n'
-     printf '777\tPENDING\thamsi\tacct1\tnormal\t56\t1\t0:00\t1-00:00:00\tN/A\t2026-12-21T10:00:00\tPriority\t\t/arf/scratch/tester/w\twait job\n' ;;
+  *"-j 888"*) printf '888\tPENDING\takya-cuda\tacct1\tnormal\t10\t1\tgres:gpu:1\t3:00\t0\tN/A\t2026-12-22T08:00:00\tJobHeldUser\theld gpu job\n' ;;
+  *%Q*) printf '777\tPENDING\thamsi\tacct1\tnormal\t56\t1\tN/A\t1-00:00:00\t1200\tN/A\t2026-12-21T10:00:00\tAssocGrpCpuLimit\twait job\n' ;;
+  *) printf '700\tRUNNING\torfoz\tacct1\tnormal\t112\t1\tN/A\t1:00:00\t1-00:00:00\t2026-12-21T09:00:00\t2026-12-21T08:59:00\tNone\torfoz12\t/arf/scratch/tester/run\tmy job\n'
+     printf '777\tPENDING\thamsi\tacct1\tnormal\t56\t1\tN/A\t0:00\t1-00:00:00\tN/A\t2026-12-21T10:00:00\tPriority\t\t/arf/scratch/tester/w\twait job\n' ;;
 esac
 """,
-    "sprio": "#!/bin/sh\necho '  JOBID PARTITION   USER  PRIORITY   AGE  JOBSIZE  PARTITION'\necho '    777 hamsi     tester    1200   100     100     1000'\n",
+    "sprio": r"""#!/bin/sh
+case "$*" in
+  *888*) echo "Unable to find jobs matching user/id(s) specified"; exit 1 ;;
+esac
+echo '  JOBID PARTITION   USER  PRIORITY   AGE  JOBSIZE  PARTITION'
+echo '    777 hamsi     tester    1200   100     100     1000'
+""",
     "sacct": r"""#!/bin/sh
 echo "$*" > "$STUB_LOG.sacct"
-printf '801\tCOMPLETED\thamsi\tacct1\t56\t2026-12-19T10:00:00\t2026-12-19T10:01:00\t2026-12-19T11:00:00\t00:59:00\t01:00:00\t0:0\thamsi3\tolder\n'
-printf '802\tFAILED\torfoz\tacct1\t112\t2026-12-20T10:00:00\t2026-12-20T10:01:00\t2026-12-20T10:02:00\t00:01:00\t01:00:00\t1:0\torfoz4\tnewer | with pipe\n'
+printf '801\tCOMPLETED\thamsi\tacct1\t56\t56\t2026-12-19T10:00:00\t2026-12-19T10:01:00\t2026-12-19T11:00:00\t00:59:00\t01:00:00\t0:0\thamsi3\tolder\n'
+printf '802\tFAILED\torfoz\tacct1\t112\t112\t2026-12-20T10:00:00\t2026-12-20T10:01:00\t2026-12-20T10:02:00\t00:01:00\t01:00:00\t1:0\torfoz4\tnewer | with pipe\n'
 """,
     "sinfo": r"""#!/bin/sh
 [ "$1" = -V ] && { echo "slurm 23.02.5"; exit 0; }
@@ -123,6 +130,7 @@ def test_my_jobs(local):
     assert [j["job_id"] for j in jobs] == ["700", "777"]
     assert jobs[0]["name"] == "my job" and jobs[0]["work_dir"] == "/arf/scratch/tester/run"
     assert "turn" in jobs[1]["reason_explained"]
+    assert jobs[0]["gres"] == "N/A" and jobs[0]["time_used"] == "1:00:00"
 
 
 def test_why_pending_all_and_one(local):
@@ -132,6 +140,16 @@ def test_why_pending_all_and_one(local):
     assert sc["jobs"][0]["reason"] == "AssocGrpCpuLimit"
     assert "quota tool" in sc["hint"] and "PRIORITY" in sc["priority_components"]
     assert not call("why_pending", {"job_id": "777"}).is_error
+
+
+def test_why_pending_for_a_held_gpu_job(local):
+    # sprio finds no held job (priority 0); say so instead of its error line.
+    r = call("why_pending", {"job_id": "888"})
+    assert not r.is_error, r.content
+    sc = r.structured_content
+    assert (sc["jobs"][0]["gres"], sc["jobs"][0]["priority"]) == ("gres:gpu:1", "0")
+    assert sc["jobs"][0]["reason_explained"].endswith("scontrol release 888")
+    assert "held job" in sc["priority_components"] and "Unable" not in sc["priority_components"]
 
 
 def test_bad_job_id_is_rejected_before_ssh(local):
@@ -154,6 +172,7 @@ def test_job_history_newest_first_and_name_with_pipe(local):
     assert not r.is_error, r.content
     jobs = r.structured_content["jobs"]
     assert jobs[0]["job_id"] == "802" and jobs[0]["name"] == "newer | with pipe"
+    assert (jobs[0]["cpus"], jobs[0]["cpus_requested"], jobs[0]["exit_code"]) == ("112", "112", "1:0")
     assert r.structured_content["by_state"] == {"FAILED": 1, "COMPLETED": 1}
     assert call("job_history", {"days": 500}).is_error
 
