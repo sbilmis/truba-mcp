@@ -21,24 +21,49 @@ CORES_PER_NODE = {"hamsi": {56}, "orfoz": {56, 112}, "barbun": {20, 40}}
 # type name: --gres=gpu:v100:1 matches no node. debug has akya and barbun-cuda
 # nodes too, with no cores-per-GPU rule. All checked with sbatch --test-only on
 # 2026-12-22.
-CPUS_PER_GPU = {"akya-cuda": 10, "barbun-cuda": 20}
-GPUS_PER_NODE = {"akya-cuda": 4, "barbun-cuda": 2}
-MAX_GPUS_PER_NODE = max(GPUS_PER_NODE.values())
+# kolyoz-cuda (ARF-ACC): 16 CPUs per GPU, H100 or H200 chosen with -C.
+CPUS_PER_GPU = {"akya-cuda": 10, "barbun-cuda": 20, "kolyoz-cuda": 16}
+GPUS_PER_NODE = {"akya-cuda": 4, "barbun-cuda": 2, "kolyoz-cuda": 4}
+# debug's GPU nodes are akya-cuda and barbun-cuda nodes.
+MAX_GPUS_PER_NODE = max(GPUS_PER_NODE["akya-cuda"], GPUS_PER_NODE["barbun-cuda"])
 CPU_ONLY_PARTITIONS = {"hamsi", "orfoz", "barbun", "smp"}
 OTHER_GPU_OPTIONS = ("gpus", "gpus-per-task", "gpus-per-socket")
 # Cores and configured memory (MB) per node (sinfo; TRUBA_cluster_reference.md).
+# kolyoz nodes count 64 CPUs: 32 cores with two threads each.
 NODE_CORES = {"hamsi": 56, "orfoz": 112, "barbun": 40, "akya-cuda": 40,
-              "barbun-cuda": 40, "smp": 224}
+              "barbun-cuda": 40, "smp": 224, "kolyoz-cuda": 64}
 NODE_MEM_MB = {"hamsi": 191551, "orfoz": 256000, "barbun": 384000,
-               "akya-cuda": 384000, "barbun-cuda": 384000, "smp": 4127980}
+               "akya-cuda": 384000, "barbun-cuda": 384000, "smp": 4127980,
+               "kolyoz-cuda": 1031257}
 # The most memory a core gets (MaxMemPerCPU). A job asking for more per core is
 # given more cores per task until it fits, after TRUBA's submit check, and is
 # charged for them (seen with held jobs on 2026-12-22).
 MAX_MEM_PER_CPU_MB = {"hamsi": 3401, "orfoz": 2170, "barbun": 9500, "smp": 17000,
-                      "debug": 2170, "akya-cuda": 9500, "barbun-cuda": 9500}
+                      "debug": 2170, "akya-cuda": 9500, "barbun-cuda": 9500,
+                      "kolyoz-cuda": 16000}
+# The memory a CPU gets when the job does not say (DefMemPerCPU), where it
+# matters for the notes.
+DEF_MEM_PER_CPU_MB = {"kolyoz-cuda": 14000}
+# On kolyoz-cuda a --mem above that was kept as asked at submit (a held job with
+# 16 CPUs and --mem=300G still had 16 CPUs); --mem-per-cpu above it doubled the
+# CPUs as on ARF.
+MEM_KEPT_AT_SUBMIT = {"kolyoz-cuda"}
 MAX_WALLTIME_S = 3 * 86400
 DEBUG_MAX_WALLTIME_S = 4 * 3600
-ARF_ACC_PARTITIONS = {"kolyoz-cuda", "palamut-cuda"}
+
+# ARF-ACC: a separate Slurm cluster (named "cuda") used from cuda-ui
+# (172.16.6.16), on the same /arf file system, for projects with access to it.
+# palamut-cuda is in the documentation but was not open to the account used for
+# checking (2026-12-22).
+CLUSTERS = ("arf", "arf-acc")
+ACC_PARTITIONS = {"kolyoz-cuda", "palamut-cuda"}
+ARF_ACC_PARTITIONS = ACC_PARTITIONS
+ACC_DEFAULT_PARTITION = "kolyoz-cuda"
+# A job without --time gets the partition's DefaultTime: 2 minutes on kolyoz-cuda.
+DEFAULT_TIME_S = {"kolyoz-cuda": 120}
+GPU_TYPES = {"kolyoz-cuda": ("H100", "H200")}
+# kolyoz-cuda needs --nodes too, but a range such as 1-2 is accepted there.
+NODES_GIVEN = {"kolyoz-cuda"}
 # TRUBA's submit check refuses jobs on these partitions without an exact node
 # count (-N 1; a range such as 1-2 is refused too), even when the cores per node
 # are right. Checked with sbatch --test-only on 2026-12-21; debug and smp do
@@ -46,6 +71,13 @@ ARF_ACC_PARTITIONS = {"kolyoz-cuda", "palamut-cuda"}
 NODES_REQUIRED = {"hamsi", "orfoz", "barbun", "akya-cuda", "barbun-cuda"}
 # The partition a job without --partition goes to (sinfo marks it with *).
 DEFAULT_PARTITION = "orfoz"
+
+
+def cluster_of(partition: str | None) -> str | None:
+    """"arf-acc" for ARF-ACC partitions, "arf" for others, None when not named."""
+    if not partition:
+        return None
+    return "arf-acc" if partition in ACC_PARTITIONS else "arf"
 
 SHORT_OPTIONS = {
     "-p": "partition", "-N": "nodes", "-n": "ntasks", "-c": "cpus-per-task",
@@ -175,6 +207,8 @@ def cpus_per_node(opts: dict[str, str]) -> int | None:
     if tpn is not None:
         return tpn * cpt
     n = _int(opts.get("ntasks"))
+    if n is not None and "-" in opts.get("nodes", ""):
+        return None            # a node range: how tasks split is Slurm's choice
     nodes = _int((opts.get("nodes") or "1").split("-")[0])
     if n is not None and nodes and n % nodes == 0:
         return n // nodes * cpt
@@ -198,7 +232,7 @@ def cores_after_memory(opts: dict[str, str], partition: str | None,
     tasks = max(1, cpn // cpt)
     if "mem" in opts:
         mem = memory_mb(opts["mem"])
-        if not mem:          # unreadable, or --mem=0: all of the node's memory
+        if not mem or partition in MEM_KEPT_AT_SUBMIT:   # --mem=0: the whole node
             return None
         need = -(-mem // limit)
         if need <= cpn:
@@ -212,8 +246,10 @@ def cores_after_memory(opts: dict[str, str], partition: str | None,
     return None
 
 
-def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
-    """First-pass check of a job script against TRUBA's rules."""
+def check_script(script: str, extra: dict[str, str] | None = None,
+                 cluster: str = "arf") -> dict:
+    """First-pass check of a job script against TRUBA's rules. cluster is where
+    a script without --partition would go ("arf" or "arf-acc")."""
     opts = parse_directives(script)
     opts.update(extra or {})
     problems: list[str] = []   # sbatch will reject it, or it can never run
@@ -226,13 +262,20 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
 
     part = opts.get("partition", "")
     parts = [p for p in part.split(",") if p]
-    if not parts:
+    if not parts and cluster == "arf-acc":
+        notes.append(f"No --partition: on ARF-ACC the job goes to {ACC_DEFAULT_PARTITION}.")
+        one: str | None = ACC_DEFAULT_PARTITION
+    elif not parts:
         warnings.append(f"No --partition: the job goes to the default partition, "
                         f"{DEFAULT_PARTITION}. Name one (for example hamsi, orfoz, barbun, "
                         "debug) so the request is explicit.")
-        one: str | None = DEFAULT_PARTITION
+        one = DEFAULT_PARTITION
     else:
         one = parts[0] if len(parts) == 1 else None
+        if len({cluster_of(p) for p in parts}) > 1:
+            problems.append(f"{part} mixes partitions of ARF and ARF-ACC, two separate "
+                            "clusters: a job goes to one of them.")
+    cluster = cluster_of(one) or cluster
 
     if one in NODES_REQUIRED:
         nodes = opts.get("nodes", "")
@@ -242,10 +285,12 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
                             f"{got}, TRUBA refuses the job even when the cores per node are "
                             "right.")
 
-    if one in ARF_ACC_PARTITIONS:
-        problems.append(f"{one} is on ARF-ACC, a separate cluster used from cuda-ui "
-                        "(172.16.6.16) by projects with access to it. It does not appear "
-                        "on arf-ui1 to arf-ui5.")
+    if one in NODES_GIVEN and not opts.get("nodes"):
+        problems.append(f"{one} needs --nodes (-N 1): without it TRUBA refuses the job with "
+                        f"its cores-per-GPU message. A range such as -N 1-2 is accepted.")
+    if one == "palamut-cuda":
+        warnings.append("palamut-cuda was not open to the account these rules were checked "
+                        "with; sbatch --test-only below shows whether it is open to yours.")
 
     cpn = cpus_per_node(opts)
     if one in CORES_PER_NODE and cpn is not None and cpn not in CORES_PER_NODE[one]:
@@ -256,8 +301,18 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
     other_gpu = [k for k in OTHER_GPU_OPTIONS if k in opts]
     item = gres_gpu(opts)
     if item and not re.fullmatch(r"gpu(:\d+)?", item):
-        problems.append(f"TRUBA's GPUs have no type name, so --gres={item} matches no node. "
-                        f"Write --gres=gpu:{gpus or 1}.")
+        text = (f"TRUBA's GPUs have no type name, so --gres={item} matches no node. "
+                f"Write --gres=gpu:{gpus or 1}.")
+        if one in GPU_TYPES:
+            text += f" On {one}, choose the GPU type with -C: " + " or ".join(
+                f"-C {t}" for t in GPU_TYPES[one]) + "."
+        problems.append(text)
+    if one in GPU_TYPES and opts.get("constraint"):
+        wanted = re.split(r"[|&,]", opts["constraint"])
+        if not set(wanted) <= set(GPU_TYPES[one]):
+            warnings.append(f"On {one}, -C chooses the GPU type: "
+                            + " or ".join(GPU_TYPES[one]) + f"; -C {opts['constraint']} "
+                            "matches no node.")
     if "cpus-per-gpu" in opts:
         notes.append("TRUBA's submit check counts cores from --ntasks-per-node, --ntasks "
                      "and --cpus-per-task, not from --cpus-per-gpu.")
@@ -284,12 +339,15 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
             if cpn is not None and cpn != want:
                 problems.append(f"{one} takes {CPUS_PER_GPU[one]} cores per GPU: {gpus} "
                                 f"GPU(s) need exactly {want} cores per node, not {cpn}.")
-    if cpn is None and one in CORES_PER_NODE:
+    if cpn is None and (one in CORES_PER_NODE or one in CPUS_PER_GPU):
         notes.append("Could not work out the cores per node from the script; "
                      "sbatch --test-only below has the final word.")
 
     t = opts.get("time")
-    if t is None:
+    if t is None and one in DEFAULT_TIME_S:
+        warnings.append(f"No --time: {one} gives such a job only "
+                        f"{DEFAULT_TIME_S[one] // 60} minutes, then ends it. Set --time.")
+    elif t is None:
         warnings.append("No --time: the job gets the partition's default time limit. "
                         "Set it; shorter jobs can start sooner in backfill.")
     else:
@@ -303,6 +361,13 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
                             "and it is not extended. Write checkpoints and chain jobs with "
                             "--dependency=afterany:JOBID.")
 
+    if one in MEM_KEPT_AT_SUBMIT and cpn and "mem" in opts:
+        mem = memory_mb(opts["mem"]) or 0
+        if mem > cpn * MAX_MEM_PER_CPU_MB[one]:
+            notes.append(f"{one} gives at most {MAX_MEM_PER_CPU_MB[one]} MB per CPU; a --mem "
+                         "above that was kept as asked at submit (checked with a held job), "
+                         "but how Slurm treats it when the job starts was not checked. For "
+                         "more memory, asking for more GPUs and CPUs together is safe.")
     after = cores_after_memory(opts, one, cpn)
     if after is not None and cpn is not None:
         limit = MAX_MEM_PER_CPU_MB[one or ""]
@@ -330,15 +395,19 @@ def check_script(script: str, extra: dict[str, str] | None = None) -> dict:
             per = memory_mb(opts["mem-per-cpu"])
             mem = per * cpn if per is not None else None
         if mem is not None and mem > NODE_MEM_MB[one]:
-            problems.append(f"Asks for about {mem // 1024} GB per node, more than a {one} node "
-                            f"has (about {NODE_MEM_MB[one] // 1024} GB). For more memory on one "
-                            "node, the smp partition has 224 cores and nearly 4 TB.")
+            text = (f"Asks for about {mem // 1024} GB per node, more than a {one} node has "
+                    f"(about {NODE_MEM_MB[one] // 1024} GB).")
+            if cluster == "arf":
+                text += (" For more memory on one node, the smp partition has 224 cores and "
+                         "nearly 4 TB.")
+            problems.append(text)
 
-    if "chdir" in opts and not opts["chdir"].startswith("/arf/scratch/"):
+    if cluster == "arf" and "chdir" in opts and not opts["chdir"].startswith("/arf/scratch/"):
         problems.append("Jobs run only from under /arf/scratch on TRUBA; --chdir points "
                         "elsewhere.")
 
-    return {"directives": opts, "cpus_per_node": cpn, "gpus_per_node": gpus,
+    return {"cluster": cluster, "directives": opts, "cpus_per_node": cpn,
+            "gpus_per_node": gpus,
             "cpus_per_node_after_memory": after,
             "problems": problems, "warnings": warnings, "notes": notes}
 

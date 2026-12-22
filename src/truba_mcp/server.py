@@ -1,4 +1,4 @@
-"""truba-mcp: a read-only MCP server for users of the TRUBA ARF cluster.
+"""truba-mcp: an MCP server for users of TRUBA's ARF and ARF-ACC clusters.
 
 It works over SSH as the user's own account (never root) and changes nothing on
 the cluster: it reads Slurm and Lustre state, files under the user's home and
@@ -8,6 +8,8 @@ searches the TRUBA documentation kept on this computer.
 Configuration (environment variables):
     TRUBA_HOST        SSH destination, e.g. USERNAME@172.16.6.11 or an alias
                       from ~/.ssh/config (default 172.16.6.11, arf-ui1)
+    TRUBA_ACC_HOST    SSH destination for ARF-ACC (cuda-ui, kolyoz-cuda), e.g.
+                      USERNAME@172.16.6.16; unset: ARF only
     TRUBA_DOCS        more documentation to search: files, folders or globs,
                       separated by ":" (the myquota tips and a copy of
                       docs.truba.gov.tr are always included)
@@ -44,8 +46,11 @@ from .docs import DocIndex
 from .remote import Remote, RemoteError
 
 INSTRUCTIONS = """\
-Tools for the TRUBA ARF cluster (Turkey's national HPC centre), working as the
-user's own account over SSH. They only read, unless the user enabled
+Tools for TRUBA (Turkey's national HPC centre), working as the user's own
+account over SSH: the ARF cluster, and ARF-ACC (kolyoz-cuda, H100 and H200
+GPUs) when the user set it up. The two are separate Slurm clusters with their
+own job IDs, queues and modules, on the same /arf file system; results say
+which cluster they come from. They only read, unless the user enabled
 submit_job and cancel_job. The TRUBA VPN must be connected; if a tool says the
 login node cannot be reached, ask the user to connect it.
 
@@ -79,6 +84,13 @@ MODULE_QUERY = re.compile(r"^[A-Za-z0-9_.+\-/]{1,64}$")
 
 mcp = MCPServer("truba", instructions=INSTRUCTIONS, version="0.1.0")
 remote = Remote()
+acc_remote: Remote | None = (Remote(host=os.environ["TRUBA_ACC_HOST"])
+                             if os.environ.get("TRUBA_ACC_HOST") else None)
+
+AllClusters = Literal["all", "arf", "arf-acc"]
+OneCluster = Literal["arf", "arf-acc"]
+AnyCluster = Literal["auto", "arf", "arf-acc"]
+CLUSTER_NAMES = {"arf": "ARF", "arf-acc": "ARF-ACC"}
 
 
 # --- helpers ----------------------------------------------------------------
@@ -115,9 +127,49 @@ async def _docs() -> DocIndex:
     return _index
 
 
-async def _run(script: str, *args: str, timeout: float = 60) -> tuple[str, str, int]:
+def _remote(cluster: str = "arf") -> Remote:
+    if cluster == "arf-acc":
+        if acc_remote is None:
+            raise ToolError("ARF-ACC is not set up here: the server needs TRUBA_ACC_HOST, "
+                            "the SSH destination of cuda-ui (e.g. USERNAME@172.16.6.16).")
+        return acc_remote
+    return remote
+
+
+def _clusters() -> list[str]:
+    """The clusters set up here: ARF always, ARF-ACC with TRUBA_ACC_HOST."""
+    return ["arf"] + (["arf-acc"] if acc_remote is not None else [])
+
+
+def _targets(cluster: str) -> list[str]:
+    if cluster in ("all", "auto", ""):
+        return _clusters()
+    _remote(cluster)
+    return [cluster]
+
+
+async def _each(cluster: str, fn) -> tuple[dict[str, Any], dict[str, str]]:
+    """fn(c) for each target cluster at once: results and errors by cluster.
+    Fails only when every cluster failed."""
+    targets = _targets(cluster)
+    outs = await asyncio.gather(*(fn(c) for c in targets), return_exceptions=True)
+    results, errors = {}, {}
+    for c, o in zip(targets, outs):
+        if isinstance(o, BaseException):
+            if not isinstance(o, (ToolError, RemoteError)):
+                raise o
+            errors[c] = str(o)
+        else:
+            results[c] = o
+    if not results:
+        raise ToolError("; ".join(f"{CLUSTER_NAMES[c]}: {e}" for c, e in errors.items()))
+    return results, errors
+
+
+async def _run(script: str, *args: str, timeout: float = 60,
+               cluster: str = "arf") -> tuple[str, str, int]:
     try:
-        r = await remote.run(script, args, timeout=timeout)
+        r = await _remote(cluster).run(script, args, timeout=timeout)
     except RemoteError as e:
         raise ToolError(str(e)) from None
     return r.stdout, r.stderr, r.rc
@@ -233,26 +285,40 @@ async def _read_remote(path: str, mode: str, lines: int, max_bytes: int) -> dict
 
 @mcp.tool(annotations=READ_ONLY)
 async def check_connection() -> dict[str, Any]:
-    """Check that the TRUBA login node can be reached and who we are logged in as.
+    """Check that the TRUBA login nodes can be reached and who we are logged in
+    as: for ARF, and for ARF-ACC when it is set up.
 
-    Call this first when other tools fail. It returns the user name, login node,
-    default Slurm account and Slurm version.
+    Call this first when other tools fail. For each cluster it returns the user
+    name, login node, default Slurm account, Slurm version and cluster name.
     """
     script = r"""
 echo "user=$(id -un)"
 echo "login_node=$(hostname)"
 echo "default_account=$(sacctmgr -nP show user "$(id -un)" format=defaultaccount 2>/dev/null)"
 echo "slurm=$(sinfo -V 2>/dev/null)"
+echo "slurm_cluster=$(scontrol show config 2>/dev/null | awk '$1=="ClusterName"{print $3}')"
 """
-    out, err, rc = await _run(script, timeout=30)
-    info: dict[str, Any] = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
-    info["ssh_destination"] = remote.host
-    return info
+    async def one(c: str) -> dict[str, Any]:
+        out, err, rc = await _run(script, timeout=30, cluster=c)
+        info: dict[str, Any] = {"cluster": c}
+        info.update(dict(l.split("=", 1) for l in out.splitlines() if "=" in l))
+        info["ssh_destination"] = _remote(c).host
+        return info
+    results, errors = await _each("all", one)
+    out: dict[str, Any] = {"clusters": list(results.values())}
+    if errors:
+        out["errors"] = errors
+    if acc_remote is None:
+        out["note"] = ("ARF-ACC (kolyoz-cuda) is not set up; with access to it, set "
+                       "TRUBA_ACC_HOST.")
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def quota(account: str = "") -> str:
-    """The user's TRUBA quota report (the myquota tool).
+async def quota(account: str = "", cluster: AllClusters = "all") -> str:
+    """The user's TRUBA quota report (the myquota tool), for ARF and for ARF-ACC
+    when it is set up: each cluster has its own core-hours and core limits; the
+    disk quota on /arf is shared.
 
     Core-hours used, booked by running jobs and left; how many cores the account
     may use at the same time; QOS and job-count limits; disk and file quota; and
@@ -268,10 +334,18 @@ async def quota(account: str = "") -> str:
             raise ToolError(f"Not a Slurm account name: {account!r}")
         args = (account,)
     script = "export NO_COLOR=1\n" + path.read_text(encoding="utf-8")
-    out, err, rc = await _run(script, *args, timeout=90)
-    if rc != 0:
-        raise _fail(err, "myquota failed")
-    return out.strip()
+
+    async def one(c: str) -> str:
+        out, err, rc = await _run(script, *args, timeout=90, cluster=c)
+        if rc != 0:
+            raise _fail(err, "myquota failed")
+        return out.strip()
+    results, errors = await _each(cluster, one)
+    if len(results) == 1 and not errors:
+        return next(iter(results.values()))
+    parts = [f"== {CLUSTER_NAMES[c]} ==\n{text}" for c, text in results.items()]
+    parts += [f"== {CLUSTER_NAMES[c]} ==\nCould not read: {e}" for c, e in errors.items()]
+    return "\n\n".join(parts)
 
 
 JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes", "gres",
@@ -280,8 +354,10 @@ JOB_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes",
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def my_jobs(state: Literal["all", "pending", "running"] = "all") -> dict[str, Any]:
-    """The user's jobs in the queue now (squeue), with reasons for waiting ones.
+async def my_jobs(state: Literal["all", "pending", "running"] = "all",
+                  cluster: AllClusters = "all") -> dict[str, Any]:
+    """The user's jobs in the queue now (squeue), with reasons for waiting ones,
+    on ARF and ARF-ACC (each job says which; job IDs are per cluster).
 
     gres is what the job asked for per node besides cores, e.g. gres:gpu:1 for
     one GPU (N/A: nothing). start_time of a pending job is Slurm's estimate; N/A
@@ -291,22 +367,31 @@ async def my_jobs(state: Literal["all", "pending", "running"] = "all") -> dict[s
     flag = {"all": "", "pending": "-t PD", "running": "-t R"}[state]
     script = ('squeue -h -u "$(id -un)" ' + flag +
               r" -o $'%i\t%T\t%P\t%a\t%q\t%C\t%D\t%b\t%M\t%l\t%S\t%V\t%r\t%N\t%Z\t%j'")
-    out, err, rc = await _run(script)
-    if rc != 0:
-        raise _fail(err, "squeue failed")
-    jobs = _rows(out, JOB_FIELDS)
+    async def one(c: str) -> list[dict[str, str]]:
+        out, err, rc = await _run(script, cluster=c)
+        if rc != 0:
+            raise _fail(err, "squeue failed")
+        return [{"cluster": c, **j} for j in _rows(out, JOB_FIELDS)]
+    results, errors = await _each(cluster, one)
+    jobs = [j for c in results for j in results[c]]
     counts: dict[str, int] = {}
     for j in jobs:
         counts[j["state"]] = counts.get(j["state"], 0) + 1
         if j["state"] == "PENDING":
             j["reason_explained"] = rules.explain_reason(j["reason"], j["job_id"]) or ""
-    return {"count": len(jobs), "by_state": counts, "jobs": jobs}
+    out: dict[str, Any] = {"count": len(jobs), "by_state": counts, "jobs": jobs,
+                           "clusters": list(results)}
+    if errors:
+        out["errors"] = errors
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def job_details(job_id: str, include_script: bool = False) -> dict[str, Any]:
+async def job_details(job_id: str, include_script: bool = False,
+                      cluster: AnyCluster = "auto") -> dict[str, Any]:
     """Everything Slurm knows about one job in the queue or just finished
-    (scontrol show job), optionally with its batch script.
+    (scontrol show job), optionally with its batch script. cluster "auto" looks
+    on ARF, then on ARF-ACC.
 
     For jobs that ended earlier, use job_history or job_efficiency.
     """
@@ -314,18 +399,25 @@ async def job_details(job_id: str, include_script: bool = False) -> dict[str, An
     script = 'scontrol show job -o -d "$1"\n'
     if include_script:
         script += 'echo "@@SCRIPT"\nscontrol write batch_script "$1" - 2>&1\n'
-    out, err, rc = await _run(script, jid)
-    sec = _sections(out)
-    first = sec.get("", "").strip()
-    if not first:
-        if "Invalid job id" in err:
-            raise ToolError(f"Job {jid} is no longer in the queue (Slurm keeps finished jobs "
-                            "only a few minutes). Use job_history or job_efficiency for it.")
-        raise _fail(err, f"Slurm does not know job {jid}.")
-    result: dict[str, Any] = {"jobs": [_keyvalues(l) for l in first.splitlines() if l.strip()]}
-    if include_script:
-        result["batch_script"] = sec.get("SCRIPT", "")
-    return result
+    last_err = ""
+    for c in _targets(cluster):
+        out, err, rc = await _run(script, jid, cluster=c)
+        sec = _sections(out)
+        first = sec.get("", "").strip()
+        if first:
+            result: dict[str, Any] = {"cluster": c, "jobs": [
+                _keyvalues(l) for l in first.splitlines() if l.strip()]}
+            if include_script:
+                result["batch_script"] = sec.get("SCRIPT", "")
+            return result
+        last_err = err
+        if "Invalid job id" not in err:
+            raise _fail(err, f"Slurm does not know job {jid}.")
+    where = " or ".join(CLUSTER_NAMES[c] for c in _targets(cluster))
+    if "Invalid job id" in last_err:
+        raise ToolError(f"Job {jid} is not in the queue on {where} (Slurm keeps finished "
+                        "jobs only a few minutes). Use job_history or job_efficiency for it.")
+    raise _fail(last_err, f"Slurm does not know job {jid}.")
 
 
 PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nodes", "gres",
@@ -333,11 +425,51 @@ PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nod
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def why_pending(job_id: str = "") -> dict[str, Any]:
+async def why_pending(job_id: str = "", cluster: AnyCluster = "auto") -> dict[str, Any]:
     """Explain why a job is waiting: its reason in plain words, its priority
     components (sprio) and Slurm's start estimate. Without job_id, covers all of
-    the user's waiting jobs (up to 20).
+    the user's waiting jobs (up to 20 per cluster), on ARF and ARF-ACC.
     """
+    if job_id:
+        _job_id(job_id)
+    found: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    for c in _targets(cluster):
+        try:
+            r = await _why_pending(job_id, c)
+        except ToolError as e:
+            if job_id:
+                raise
+            errors[c] = str(e)
+            continue
+        if r["jobs"]:
+            found.append(r)
+            if job_id:
+                break
+    if not found:
+        if job_id:
+            raise ToolError(f"Job {job_id} is not in the queue: it has finished or never "
+                            "existed. See job_history for finished jobs.")
+        out: dict[str, Any] = {"jobs": [], "message": "You have no waiting jobs."}
+        if errors:
+            out["errors"] = errors
+        return out
+    if len(found) == 1:
+        result = found[0]
+    else:
+        result = {"jobs": [j for r in found for j in r["jobs"]],
+                  "priority_components": "\n\n".join(
+                      f"{CLUSTER_NAMES[r['jobs'][0]['cluster']]}:\n{r['priority_components']}"
+                      for r in found)}
+        hints = [r["hint"] for r in found if "hint" in r]
+        if hints:
+            result["hint"] = hints[0]
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+async def _why_pending(job_id: str, c: str) -> dict[str, Any]:
     if job_id:
         ids_expr = '"$1"'
         args: tuple[str, ...] = (_job_id(job_id),)
@@ -350,14 +482,11 @@ squeue -h -j "$ids" -o $'%i\\t%T\\t%P\\t%a\\t%q\\t%C\\t%D\\t%b\\t%l\\t%Q\\t%S\\t
 echo "@@SPRIO"
 sprio -l -j "$ids" 2>&1
 """
-    out, err, rc = await _run(script, *args)
+    out, err, rc = await _run(script, *args, cluster=c)
     sec = _sections(out)
-    jobs = _rows(sec.get("", ""), PENDING_FIELDS)
+    jobs = [{"cluster": c, **j} for j in _rows(sec.get("", ""), PENDING_FIELDS)]
     if not jobs:
-        if job_id:
-            raise ToolError(f"Job {job_id} is not in the queue: it has finished or never "
-                            "existed. See job_history for finished jobs.")
-        return {"jobs": [], "message": "You have no waiting jobs."}
+        return {"jobs": []}
     for j in jobs:
         j["reason_explained"] = (rules.explain_reason(j["reason"], j["job_id"]) or
                                  "No TRUBA-specific explanation; see the Slurm squeue "
@@ -381,20 +510,22 @@ sprio -l -j "$ids" 2>&1
 
 
 HISTORY_FIELDS = ["job_id", "state", "partition", "account", "cpus", "cpus_requested",
-                  "submit", "start",
-                  "end", "elapsed", "time_limit", "exit_code", "node_list", "name"]
+                  "submit", "start", "end", "elapsed", "time_limit", "exit_code",
+                  "node_list", "alloc_tres", "name"]
 ALL_JOB_STATES = ("PENDING,RUNNING,SUSPENDED,COMPLETED,CANCELLED,FAILED,TIMEOUT,NODE_FAIL,"
                   "PREEMPTED,BOOT_FAIL,DEADLINE,OUT_OF_MEMORY,REQUEUED,RESIZING,REVOKED")
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def job_history(days: int = 7, max_jobs: int = 50,
-                      state: str = "") -> dict[str, Any]:
-    """The user's recent jobs from accounting (sacct), newest first.
+async def job_history(days: int = 7, max_jobs: int = 50, state: str = "",
+                      cluster: AllClusters = "all") -> dict[str, Any]:
+    """The user's recent jobs from accounting (sacct), newest first, on ARF and
+    ARF-ACC (each job says which).
 
     state filters by Slurm state, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY, COMPLETED,
     CANCELLED. cpus is what the job was given (0 if it never started);
-    cpus_requested is what it asked for. TRUBA's accounting does not record GPUs.
+    cpus_requested is what it asked for. gpus is the GPUs it was given: ARF-ACC
+    records them, ARF's accounting does not (empty there).
     """
     if not 1 <= days <= 90:
         raise ToolError("days must be between 1 and 90.")
@@ -410,22 +541,35 @@ async def job_history(days: int = 7, max_jobs: int = 50,
     script = (f'sacct -u "$(id -un)" -X -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
               f"-s {states} "
               "-o JobID,State,Partition,Account,AllocCPUS,ReqCPUS,Submit,Start,End,Elapsed,"
-              "Timelimit,ExitCode,NodeList,JobName")
-    out, err, rc = await _run(script, str(days))
-    if rc != 0:
-        raise _fail(err, "sacct failed")
-    jobs = _rows(out, HISTORY_FIELDS)
+              "Timelimit,ExitCode,NodeList,AllocTRES,JobName")
+
+    async def one(c: str) -> list[dict[str, str]]:
+        out, err, rc = await _run(script, str(days), cluster=c)
+        if rc != 0:
+            raise _fail(err, "sacct failed")
+        rows = []
+        for j in _rows(out, HISTORY_FIELDS):
+            tres = j.pop("alloc_tres")
+            rows.append({"cluster": c, **j, "gpus": analysis.tres(tres, "gres/gpu")})
+        return rows
+    results, errors = await _each(cluster, one)
+    jobs = [j for c in results for j in results[c]]
     jobs.sort(key=lambda j: j["submit"], reverse=True)
     counts: dict[str, int] = {}
     for j in jobs:
         key = j["state"].split()[0] if j["state"] else "?"
         counts[key] = counts.get(key, 0) + 1
-    return {"days": days, "total": len(jobs), "by_state": counts, "jobs": jobs[:max_jobs]}
+    out: dict[str, Any] = {"days": days, "total": len(jobs), "by_state": counts,
+                           "jobs": jobs[:max_jobs]}
+    if errors:
+        out["errors"] = errors
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def job_efficiency(job_id: str) -> str:
+async def job_efficiency(job_id: str, cluster: AnyCluster = "auto") -> str:
     """How well a finished job used the cores and memory it reserved (seff).
+    cluster "auto" looks on ARF, then on ARF-ACC.
 
     TRUBA warns users whose jobs use far less CPU than they reserved.
     """
@@ -433,10 +577,14 @@ async def job_efficiency(job_id: str) -> str:
     script = r"""if command -v seff >/dev/null 2>&1; then seff "$1"; else
 echo "seff is not installed; sacct instead:"
 sacct -j "$1" -P -o JobID,State,AllocCPUS,Elapsed,TotalCPU,ReqMem,MaxRSS; fi"""
-    out, err, rc = await _run(script, jid)
-    if rc != 0 or not out.strip():
-        raise _fail(err, f"No efficiency data for job {jid}")
-    return out.strip()
+    targets = _targets(cluster)
+    err = ""
+    for c in targets:
+        out, err, rc = await _run(script, jid, cluster=c)
+        if rc == 0 and out.strip():
+            text = out.strip()
+            return text if len(_clusters()) == 1 else f"Cluster: {CLUSTER_NAMES[c]}\n{text}"
+    raise _fail(err, f"No efficiency data for job {jid}")
 
 
 def _days(days: int) -> str:
@@ -446,28 +594,37 @@ def _days(days: int) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def efficiency_summary(days: int = 30, max_jobs: int = 30) -> dict[str, Any]:
-    """Are the user's jobs sized well? For finished jobs of the last days: core
-    use (CPU efficiency), core-hours used and left idle, time used against the
-    time limit, peak memory, with advice per job; the jobs that left the most
-    core-hours idle come first. TRUBA watches efficiency. GPU use is not in
-    TRUBA's accounting, so GPU jobs are judged by their cores only.
+async def efficiency_summary(days: int = 30, max_jobs: int = 30,
+                             cluster: AllClusters = "all") -> dict[str, Any]:
+    """Are the user's jobs sized well? For finished jobs of the last days, on ARF
+    and ARF-ACC: core use (CPU efficiency), core-hours used and left idle, time
+    used against the time limit, peak memory, with advice per job; the jobs
+    that left the most core-hours idle come first. TRUBA watches efficiency.
+    How busy the GPUs were is not recorded (ARF-ACC records how many a job
+    had), so GPU jobs are judged by their cores.
     """
     script = ('sacct -u "$(id -un)" -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
               "-s CD,F,TO,OOM,CA,NF,PR "
               "-o JobID,JobName,Partition,State,AllocCPUS,ElapsedRaw,TotalCPU,TimelimitRaw,"
               "AllocTRES,MaxRSS,NNodes,Start")
-    out, err, rc = await _run(script, _days(days))
-    if rc != 0:
-        raise _fail(err, "sacct failed")
-    result = analysis.efficiency(_rows(out, analysis.EFF_FIELDS))
+    d = _days(days)
+
+    async def one(c: str) -> list[dict[str, str]]:
+        out, err, rc = await _run(script, d, cluster=c)
+        if rc != 0:
+            raise _fail(err, "sacct failed")
+        return [{"cluster": c, **r} for r in _rows(out, analysis.EFF_FIELDS)]
+    results, errors = await _each(cluster, one)
+    result = analysis.efficiency([r for c in results for r in results[c]])
     result["days"] = days
     result["jobs"] = result["jobs"][:max(1, min(max_jobs, 200))]
+    if errors:
+        result["errors"] = errors
     return result
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def wait_times(days: int = 30) -> dict[str, Any]:
+async def wait_times(days: int = 30, cluster: AllClusters = "all") -> dict[str, Any]:
     """How long the user's own jobs really waited before starting, by partition
     and by time limit (up to 1 hour, or longer), over the last days: count,
     median, shortest and longest wait. Useful next to check_job_script's
@@ -476,23 +633,44 @@ async def wait_times(days: int = 30) -> dict[str, Any]:
     script = ('sacct -u "$(id -un)" -X -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
               f"-s {ALL_JOB_STATES} "
               "-o JobID,Partition,State,AllocCPUS,NNodes,TimelimitRaw,Eligible,Start")
-    out, err, rc = await _run(script, _days(days))
-    if rc != 0:
-        raise _fail(err, "sacct failed")
-    result = analysis.waits(_rows(out, analysis.WAIT_FIELDS))
+    d = _days(days)
+
+    async def one(c: str) -> list[dict[str, str]]:
+        out, err, rc = await _run(script, d, cluster=c)
+        if rc != 0:
+            raise _fail(err, "sacct failed")
+        return [{"cluster": c, **r} for r in _rows(out, analysis.WAIT_FIELDS)]
+    results, errors = await _each(cluster, one)
+    result = analysis.waits([r for c in results for r in results[c]])
     result["days"] = days
+    if errors:
+        result["errors"] = errors
     return result
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def partitions() -> dict[str, Any]:
-    """The partitions on the login node's cluster now: availability, time limits,
-    node counts, cores allocated/idle/other/total, and limits from scontrol
-    (default memory per core, maximum time, QOS).
+async def partitions(cluster: AllClusters = "all") -> dict[str, Any]:
+    """The partitions now, on ARF and ARF-ACC: availability, time limits, node
+    counts, cores allocated/idle/other/total, and limits from scontrol (default
+    memory per core, maximum time, default time, QOS).
     """
     script = (r"sinfo -h -o $'%P\t%a\t%l\t%D\t%C'" + "\n" +
               'echo "@@SCONTROL"\nscontrol show partition -o\n')
-    out, err, rc = await _run(script)
+    results, errors = await _each(cluster, lambda c: _partitions(script, c))
+    out: dict[str, Any] = {"partitions": [p for c in results for p in results[c]],
+                           "note": ("Idle cores are not always free: nodes planned for a "
+                                    "waiting higher-priority job (plnd), reserved (resv) or "
+                                    "drained count differently.")}
+    if acc_remote is None:
+        out["note"] += (" ARF-ACC (kolyoz-cuda) is not set up here; it needs TRUBA_ACC_HOST "
+                        "and access to ARF-ACC.")
+    if errors:
+        out["errors"] = errors
+    return out
+
+
+async def _partitions(script: str, c: str) -> list[dict[str, Any]]:
+    out, err, rc = await _run(script, cluster=c)
     if rc != 0:
         raise _fail(err, "sinfo failed")
     sec = _sections(out)
@@ -507,7 +685,7 @@ async def partitions() -> dict[str, Any]:
         a, i, o, t = (row["cpus"].split("/") + ["", "", "", ""])[:4]
         kv = details.get(name, {})
         result.append({
-            "partition": name, "default": row["partition"].endswith("*"),
+            "cluster": c, "partition": name, "default": row["partition"].endswith("*"),
             "available": row["avail"], "time_limit": row["time_limit"],
             "nodes": row["nodes"],
             "cores_allocated": a, "cores_idle": i, "cores_other": o, "cores_total": t,
@@ -517,11 +695,7 @@ async def partitions() -> dict[str, Any]:
             "max_nodes_per_job": kv.get("MaxNodes", ""),
             "qos": kv.get("QoS", ""), "state": kv.get("State", ""),
         })
-    return {"partitions": result,
-            "note": ("Idle cores are not always free: nodes planned for a waiting "
-                     "higher-priority job (plnd), reserved (resv) or drained count "
-                     "differently. kolyoz-cuda and palamut-cuda are on ARF-ACC "
-                     "(cuda-ui) and do not appear from arf-ui1 to arf-ui5.")}
+    return result
 
 
 TEST_RE = re.compile(r"Job (\d+) to start at (\S+) using (\d+) processors on nodes (\S+) "
@@ -539,7 +713,9 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
     Give the script text, or script_path to a script on the cluster (in the
     user's home or /arf/scratch). options overrides #SBATCH lines, e.g.
     {"partition": "orfoz", "ntasks-per-node": "112", "time": "1-00:00:00"};
-    call repeatedly with different options to compare start times. The result's
+    call repeatedly with different options to compare start times. The job is
+    checked on the cluster its partition belongs to (kolyoz-cuda: ARF-ACC);
+    without a partition, on cluster ("auto": ARF). The result's
     qos_used says which QOS the estimate assumed ("account default" unless a
     qos option or the server's TRUBA_DEFAULT_QOS setting chose one).
     Allowed option names: """ + ", ".join(sorted(rules.ALLOWED_OPTIONS)) + "."
@@ -547,7 +723,8 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
 
 @mcp.tool(annotations=READ_ONLY, description=CHECK_JOB_SCRIPT_DOC)
 async def check_job_script(script: str = "", script_path: str = "",
-                           options: dict[str, str] = {}) -> dict[str, Any]:  # noqa: B006 (not changed)
+                           options: dict[str, str] = {},  # noqa: B006 (not changed)
+                           cluster: AnyCluster = "auto") -> dict[str, Any]:
     opts = dict(options or {})
     default_qos = os.environ.get("TRUBA_DEFAULT_QOS", "").strip()
     if default_qos and "qos" not in opts:
@@ -560,7 +737,7 @@ async def check_job_script(script: str = "", script_path: str = "",
             raise ToolError(f"Unusual characters in the value of {k}: {v!r}")
     script, path = await _script_text(script, script_path)
     workdir = path.rsplit("/", 1)[0] if path.startswith("/arf/scratch/") else ""
-    return await _check(script, opts, workdir)
+    return await _check(script, opts, workdir, cluster)
 
 
 async def _script_text(script: str, script_path: str) -> tuple[str, str]:
@@ -580,10 +757,14 @@ async def _script_text(script: str, script_path: str) -> tuple[str, str]:
     return script, path
 
 
-async def _check(script: str, opts: dict[str, str], workdir: str) -> dict[str, Any]:
+async def _check(script: str, opts: dict[str, str], workdir: str,
+                 cluster: str = "auto") -> dict[str, Any]:
     """check_job_script's work: TRUBA's rules, then sbatch --test-only run in
-    workdir (or /arf/scratch/USER when it does not exist yet)."""
-    lint = rules.check_script(script, opts)
+    workdir (or /arf/scratch/USER when it does not exist yet), on the cluster
+    of the job's partition."""
+    lint = rules.check_script(script, opts, "arf" if cluster == "auto" else cluster)
+    on = lint["cluster"]
+    _remote(on)
 
     delim = "TRUBA_MCP_" + secrets.token_hex(8)
     flags = " ".join(f"--{k}={v}" if str(v) else f"--{k}" for k, v in opts.items())
@@ -604,7 +785,7 @@ echo "$rc"
 """
     # Option values passed the OPTION_VALUE check above: no quotes or spaces.
     async def test_only() -> tuple[str, str, str]:
-        out, err, _ = await _run(remote_script, workdir)
+        out, err, _ = await _run(remote_script, workdir, cluster=on)
         sec = _sections(out)
         return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
 
@@ -621,7 +802,11 @@ echo "$rc"
                          f"it accepted the job. Slurm gives that answer for a moment at times; "
                          f"it was not a rule.")
 
+    if cluster not in ("auto", on):
+        notes.append(f"Checked on {CLUSTER_NAMES[on]}, where its partition is, not on "
+                     f"{CLUSTER_NAMES[cluster]}.")
     result: dict[str, Any] = {
+        "cluster": on,
         "accepted": bool(m),
         "qos_used": opts.get("qos") or lint["directives"].get("qos") or "account default",
         "sbatch_test_only_output": sbatch_out or err.strip(),
@@ -652,9 +837,10 @@ echo "$rc"
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def find_module(name: str) -> dict[str, Any]:
+async def find_module(name: str, cluster: AllClusters = "all") -> dict[str, Any]:
     """Search the installed environment modules (module avail) for a program,
-    e.g. "gromacs", "python", "cuda". Check here before building software.
+    e.g. "gromacs", "python", "cuda", on ARF and ARF-ACC: each has its own
+    modules. Check here before building software.
     """
     if not MODULE_QUERY.match(name):
         raise ToolError(f"Not a module name: {name!r}")
@@ -662,22 +848,36 @@ async def find_module(name: str) -> dict[str, Any]:
     echo "The module command is not set up in a login shell here." >&2; exit 6; fi
 module -t avail 2>&1 | grep -i -- "$1" | grep -v ':$' | head -n 300
 """
-    out, err, rc = await _run(script, name, timeout=90)
-    if rc not in (0, 1):
-        raise _fail(err, "module avail failed")
-    found: list[str] = []
-    for line in out.splitlines():
-        name = re.sub(r"\((?:@|D|L|E)\)$", "", line.strip())  # Lmod markers
-        if name and name not in found:
-            found.append(name)
-    return {"query": name, "count": len(found), "modules": found,
-            "load_with": "module load NAME" if found else ""}
+    query = name
+
+    async def one(c: str) -> list[str]:
+        out, err, rc = await _run(script, query, timeout=90, cluster=c)
+        if rc not in (0, 1):
+            raise _fail(err, "module avail failed")
+        found: list[str] = []
+        for line in out.splitlines():
+            m = re.sub(r"\((?:@|D|L|E)\)$", "", line.strip())  # Lmod markers
+            if m and m not in found:
+                found.append(m)
+        return found
+    results, errors = await _each(cluster, one)
+    every: list[str] = []
+    for found in results.values():
+        every += [m for m in found if m not in every]
+    out: dict[str, Any] = {"query": query, "count": len(every), "modules": every,
+                           "load_with": "module load NAME" if every else ""}
+    if len(results) > 1 or errors:
+        out["by_cluster"] = results
+    if errors:
+        out["errors"] = errors
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_files(path: str = "~", max_entries: int = 200) -> dict[str, Any]:
     """List a folder in the user's home or /arf/scratch/USERNAME on the cluster
     (type d/f/l, size in bytes, modified time, name). Relative paths start at home.
+    ARF and ARF-ACC share these folders.
     """
     max_entries = max(1, min(max_entries, 2000))
     script = RESOLVE + r"""
@@ -752,10 +952,11 @@ def agents_md() -> str:
 @mcp.tool(annotations=LOCAL_ONLY)
 async def truba_guide(section: Literal["all", "how-to-work", "where", "partitions",
                                        "job-scripts", "gpu", "memory", "interactive",
-                                       "after-submitting", "files", "policies",
+                                       "arf-acc", "after-submitting", "files", "policies",
                                        "mcp-tools"] = "all") -> dict[str, Any]:
     """TRUBA's rules for job scripts and good practice, written for agents:
-    partitions and the cores per node each accepts, GPUs and cores together,
+    partitions of ARF and ARF-ACC (kolyoz-cuda) and the cores per node each
+    accepts, GPUs and cores together,
     memory per core, time limits, interactive jobs, storage, support. Read it
     before writing or fixing a job script. Checked on TRUBA from a regular user
     account; the same text as the resource truba://agents.md.
@@ -831,7 +1032,8 @@ def _marked(out: str) -> dict[str, str]:
 
 
 async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
-                     acknowledge_warnings: bool = False) -> dict[str, Any]:
+                     acknowledge_warnings: bool = False,
+                     cluster: AnyCluster = "auto") -> dict[str, Any]:
     """Submit a job to TRUBA (sbatch). Only for a job the user asked for: show
     the user the script and check_job_script's result first. The job is
     checked again here and refused if TRUBA's rules or sbatch --test-only
@@ -843,7 +1045,9 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     given. workdir: a folder under /arf/scratch/USERNAME (created if missing);
     for script text the default is /arf/scratch/USERNAME/truba-mcp-jobs/DATE.
     acknowledge_warnings: set true only after showing the user the check's
-    warnings and the user agreed to submit anyway.
+    warnings and the user agreed to submit anyway. The job goes to the cluster
+    of its partition (kolyoz-cuda: ARF-ACC); cluster matters only for a script
+    without --partition ("auto": ARF).
     """
     global _session_submits
     lim = _limits()
@@ -868,7 +1072,8 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     chdir = directives.get("chdir", "")
     if chdir and not (chdir.rstrip("/") == root or chdir.startswith(root + "/")):
         raise ToolError(f"The script's --chdir must be under {root}.")
-    check = await _check(script, opts, chdir or workdir)
+    check = await _check(script, opts, chdir or workdir, cluster)
+    on = check["cluster"]
     if check["problems"] or not check["accepted"]:
         return {"submitted": False, "reason": "The check refused the job; nothing was "
                 "submitted. Fix the problems and check again.", "check": check}
@@ -892,12 +1097,14 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     delim = "TRUBA_MCP_" + secrets.token_hex(8)
     body = (SUBMIT.replace("@@DELIM@@", delim).replace("@@FLAGS@@", " ".join(flags))
             .replace("@@SCRIPT@@", script.rstrip("\n")))
-    out, err, _ = await _run(body, workdir, file, str(lim.max_jobs_in_queue), timeout=90)
+    out, err, _ = await _run(body, workdir, file, str(lim.max_jobs_in_queue), timeout=90,
+                             cluster=on)
     sec = _marked(out)
     if "ERR" in sec:
         raise ToolError(f"Not submitted: {sec['ERR']}")
     m = re.match(r"(\d+)", sec.get("OUT", ""))
-    entry = {"host": remote.host, "user": user, "workdir": sec.get("WD", workdir),
+    entry = {"cluster": on, "host": _remote(on).host, "user": user,
+             "workdir": sec.get("WD", workdir),
              "script_file": sec.get("FILE") or path,
              "script_sha256": hashlib.sha256(script.encode()).hexdigest(),
              "request": request, "warnings_acknowledged": check["warnings"]}
@@ -908,7 +1115,7 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
     _session_submits += request["jobs"]
     job_id = m.group(1)
     submit.write_log({"action": "submit", "job_id": job_id, **entry})
-    return {"submitted": True, "job_id": job_id, "workdir": entry["workdir"],
+    return {"submitted": True, "cluster": on, "job_id": job_id, "workdir": entry["workdir"],
             "script_file": entry["script_file"], "request": request,
             "estimate": check.get("estimate"),
             "warnings_acknowledged": check["warnings"],
@@ -917,30 +1124,48 @@ async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
             "log": str(submit.log_path())}
 
 
-async def cancel_job(job_id: str) -> dict[str, Any]:
+async def cancel_job(job_id: str, cluster: AnyCluster = "auto") -> dict[str, Any]:
     """Cancel one of the user's jobs (scancel), by its job ID; only when the user
     asked for it. One job per call. By default only jobs that submit_job
     submitted can be cancelled (setting submit.cancel = "own" allows any of the
-    user's jobs).
+    user's jobs). A job submit_job sent is cancelled on the cluster it went to;
+    for another job, with both clusters set up, say which cluster it is on: job
+    IDs are per cluster.
     """
     if not re.fullmatch(r"\d+(_\d+)?", job_id):
         raise ToolError(f"One job ID, such as 1234567 or 1234567_3; got {job_id!r}.")
     lim = _limits()
-    if lim.cancel == "submitted-here" and job_id.split("_")[0] not in submit.submitted_here(remote.host):
+    hosts = {_remote(c).host: c for c in reversed(_clusters())}
+    found = submit.find_submission(job_id.split("_")[0], hosts)
+    if lim.cancel == "submitted-here" and found is None:
         raise ToolError(f"Job {job_id} was not submitted with submit_job, so it is not "
                         "cancelled here. The user can cancel it with scancel, or allow any "
                         f'of their jobs with cancel = "own" in {submit.config_path()}.')
-    out, err, _ = await _run(CANCEL, job_id, timeout=60)
+    if found is not None:
+        on = found
+        if cluster not in ("auto", on):
+            raise ToolError(f"Job {job_id} was submitted to {CLUSTER_NAMES[on]}, not "
+                            f"{CLUSTER_NAMES[cluster]}.")
+    elif cluster != "auto":
+        on = cluster
+        _remote(on)
+    elif len(_clusters()) > 1:
+        raise ToolError(f"Job IDs are per cluster: say which cluster job {job_id} is on "
+                        "(cluster arf or arf-acc).")
+    else:
+        on = "arf"
+    out, err, _ = await _run(CANCEL, job_id, timeout=60, cluster=on)
     sec = _marked(out)
     if "ERR" in sec:
         raise ToolError(sec["ERR"])
     before = dict(zip(["user", "state", "partition", "name"], sec.get("BEFORE", "").split("|", 3)))
     ok = sec.get("RC") == "0"
-    submit.write_log({"action": "cancel" if ok else "cancel-failed", "host": remote.host,
+    submit.write_log({"action": "cancel" if ok else "cancel-failed", "cluster": on,
+                      "host": _remote(on).host,
                       "job_id": job_id, "state_before": before.get("state", "")})
     if not ok:
         raise ToolError(f"scancel failed: {err.strip() or sec}")
-    return {"cancelled": True, "job_id": job_id, "was": before,
+    return {"cancelled": True, "cluster": on, "job_id": job_id, "was": before,
             "state_now": sec.get("AFTER") or "no longer in the queue"}
 
 
@@ -952,7 +1177,8 @@ async def submit_limits() -> dict[str, Any]:
     lim = _limits()
     path = submit.config_path()
     out: dict[str, Any] = {
-        "limits": lim.as_dict(), "settings_file": str(path), "settings_file_exists": path.exists(),
+        "limits": lim.as_dict(), "clusters": _clusters(),
+        "settings_file": str(path), "settings_file_exists": path.exists(),
         "this_session": {"jobs_submitted": _session_submits,
                          "jobs_left": max(0, lim.max_jobs_per_session - _session_submits)},
         "log_file": str(submit.log_path()), "recent": submit.read_log()[-10:],

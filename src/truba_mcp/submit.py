@@ -29,7 +29,7 @@ EXAMPLE = """\
 # truba-mcp: what the submit_job and cancel_job tools may do.
 # They exist only when the server runs with TRUBA_ALLOW_SUBMIT=1.
 [submit]
-partitions = ["debug"]          # e.g. ["debug", "hamsi", "orfoz"]
+partitions = ["debug"]          # e.g. ["debug", "hamsi", "orfoz", "kolyoz-cuda"]
 max_nodes = 1
 max_cores = 56                  # per job, all nodes together
 max_gpus = 0                    # per job, all nodes together
@@ -201,7 +201,12 @@ def read_log(path: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
-def submitted_here(host: str, path: Path | None = None) -> set[str]:
-    """Job IDs this tool submitted to that host (per the local log)."""
-    return {str(e["job_id"]) for e in read_log(path)
-            if e.get("action") == "submit" and e.get("host") == host and e.get("job_id")}
+def find_submission(job_id: str, hosts: dict[str, str],
+                    path: Path | None = None) -> str | None:
+    """The cluster this tool submitted job_id to, per the local log, among the
+    SSH destinations in hosts (destination -> cluster); None if it did not."""
+    for e in reversed(read_log(path)):
+        if (e.get("action") == "submit" and str(e.get("job_id")) == job_id
+                and e.get("host") in hosts):
+            return e.get("cluster") or hosts[e["host"]]
+    return None

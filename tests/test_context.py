@@ -28,10 +28,15 @@ def test_it_says_what_it_is():
 def test_numbers_come_from_the_rules():
     text = context.section("partitions")
     for part in rules.MAX_MEM_PER_CPU_MB:
-        assert f"| {part} |" in text, part
-        assert f"{rules.MAX_MEM_PER_CPU_MB[part]:,} MB" in text, part
-    assert "(10 per GPU)" in text and "(20 per GPU)" in text
+        if rules.cluster_of(part) == "arf":
+            assert f"| {part} |" in text, part
+            assert f"{rules.MAX_MEM_PER_CPU_MB[part]:,} MB" in text, part
+    assert "(10 per GPU)" in text and "(20 per GPU)" in text and "kolyoz" not in text
     assert "akya-cuda 10, barbun-cuda 20" in context.section("gpu")
+    acc = context.section("arf-acc")
+    assert "exactly 16 per node: 1 GPU 16, 2 GPUs 32, 3 GPUs 48, 4 GPUs 64" in acc
+    assert "at most 16,000 MB: about 250 GB per GPU" in acc
+    assert "only 2 minutes" in acc and "-C H100 or -C H200" in acc
 
 
 def test_tools_it_names_exist():

@@ -1,8 +1,10 @@
 """Summaries of the user's own finished jobs, from sacct rows.
 
 Only the user's own jobs: TRUBA hides other users' jobs (PrivateData), so
-waiting times here are what this user saw, not the whole cluster's. GPUs are
-not in TRUBA's accounting, so efficiency is about cores and memory only.
+waiting times here are what this user saw, not the whole cluster's. How busy
+GPUs were is not recorded (ARF does not even record how many a job had; ARF-ACC
+does), so efficiency is about cores and memory. Rows may carry a "cluster" key:
+job IDs are only unique within one cluster.
 """
 
 from __future__ import annotations
@@ -76,9 +78,10 @@ def _hours(seconds: float) -> str:
 
 def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
     """Per-job CPU and time use, worst first, with advice."""
-    jobs: dict[str, dict[str, Any]] = {}
+    jobs: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         base, _, step = r["job_id"].partition(".")
+        key = (r.get("cluster", ""), base)
         if not step:
             if r["start"] in ("", "None", "Unknown") or not r["elapsed_s"].isdigit():
                 continue
@@ -86,17 +89,19 @@ def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
             elapsed = int(r["elapsed_s"])
             if cores == 0 or elapsed == 0:
                 continue
-            jobs[base] = {"job_id": base, "name": r["name"], "partition": r["partition"],
+            jobs[key] = {"cluster": r.get("cluster", ""), "job_id": base,
+                         "gpus": tres(r["alloc_tres"], "gres/gpu"),
+                         "name": r["name"], "partition": r["partition"],
                           "state": r["state"].split()[0], "cores": cores,
                           "elapsed_s": elapsed, "cpu_s": cpu_seconds(r["total_cpu"]),
                           "limit_s": int(r["timelimit_min"]) * 60
                           if r["timelimit_min"].isdigit() else None,
                           "mem_mb": size_mb(tres(r["alloc_tres"], "mem")) or None,
                           "nodes": int(r["nodes"] or 1), "peak_mb": 0.0}
-        elif base in jobs:
+        elif key in jobs:
             peak = size_mb(r["max_rss"]) if r["max_rss"] else None
             if peak:
-                jobs[base]["peak_mb"] = max(jobs[base]["peak_mb"], peak)
+                jobs[key]["peak_mb"] = max(jobs[key]["peak_mb"], peak)
 
     out = []
     for j in jobs.values():
@@ -122,16 +127,21 @@ def efficiency(rows: list[dict[str, str]]) -> dict[str, Any]:
                 and j["elapsed_s"] < SHORT_USE * j["limit_s"]):
             notes.append(f"used {j['elapsed_s'] / j['limit_s']:.0%} of its time limit: a "
                          "shorter limit often starts sooner")
-        out.append({"job_id": j["job_id"], "name": j["name"], "partition": j["partition"],
-                    "state": j["state"], "interactive": interactive(j["name"]),
-                    "cores": j["cores"],
-                    "elapsed_h": round(j["elapsed_s"] / HOUR, 2),
-                    "core_hours": round(core_s / HOUR, 2),
-                    "cpu_efficiency": round(cpu_eff, 3),
-                    "peak_memory_one_task_mb": round(j["peak_mb"]) if j["peak_mb"] else None,
-                    "memory_reserved_per_node_mb": round(j["mem_mb"] / j["nodes"])
-                    if j["mem_mb"] else None,
-                    "advice": notes})
+        row = {"job_id": j["job_id"], "name": j["name"], "partition": j["partition"],
+               "state": j["state"], "interactive": interactive(j["name"]),
+               "cores": j["cores"],
+               "elapsed_h": round(j["elapsed_s"] / HOUR, 2),
+               "core_hours": round(core_s / HOUR, 2),
+               "cpu_efficiency": round(cpu_eff, 3),
+               "peak_memory_one_task_mb": round(j["peak_mb"]) if j["peak_mb"] else None,
+               "memory_reserved_per_node_mb": round(j["mem_mb"] / j["nodes"])
+               if j["mem_mb"] else None,
+               "advice": notes}
+        if j["cluster"]:
+            row = {"cluster": j["cluster"], **row}
+        if j["gpus"]:
+            row["gpus"] = int(j["gpus"]) if j["gpus"].isdigit() else j["gpus"]
+        out.append(row)
     out.sort(key=lambda x: (-(1 - x["cpu_efficiency"]) * x["core_hours"], x["job_id"]))
     total = sum(x["core_hours"] for x in out)
     idle = sum((1 - x["cpu_efficiency"]) * x["core_hours"] for x in out)
@@ -160,12 +170,13 @@ def waits(rows: list[dict[str, str]]) -> dict[str, Any]:
         limit = int(r["timelimit_min"]) if r["timelimit_min"].isdigit() else None
         kind = ("time limit up to 1 hour" if limit is not None and limit <= 60
                 else "time limit over 1 hour")
-        groups.setdefault((r["partition"], kind), []).append(
+        groups.setdefault((r.get("cluster", ""), r["partition"], kind), []).append(
             (start - eligible).total_seconds())
     out = []
-    for (part, kind), secs in sorted(groups.items()):
+    for (cluster, part, kind), secs in sorted(groups.items()):
         secs.sort()
-        out.append({"partition": part, "jobs": kind, "count": len(secs),
+        out.append({**({"cluster": cluster} if cluster else {}),
+                    "partition": part, "jobs": kind, "count": len(secs),
                     "median_wait": _span(statistics.median(secs)),
                     "longest_wait": _span(secs[-1]), "shortest_wait": _span(secs[0])})
     return {"waits": out,

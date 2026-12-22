@@ -52,8 +52,8 @@ case "$*" in
     printf '904\tdebug\tCANCELLED by 1\t1\t1\t3\tUnknown\tNone\n'
     exit 0 ;;
 esac
-printf '801\tCOMPLETED\thamsi\tacct1\t56\t56\t2026-12-19T10:00:00\t2026-12-19T10:01:00\t2026-12-19T11:00:00\t00:59:00\t01:00:00\t0:0\thamsi3\tolder\n'
-printf '802\tFAILED\torfoz\tacct1\t112\t112\t2026-12-20T10:00:00\t2026-12-20T10:01:00\t2026-12-20T10:02:00\t00:01:00\t01:00:00\t1:0\torfoz4\tnewer | with pipe\n'
+printf '801\tCOMPLETED\thamsi\tacct1\t56\t56\t2026-12-19T10:00:00\t2026-12-19T10:01:00\t2026-12-19T11:00:00\t00:59:00\t01:00:00\t0:0\thamsi3\tbilling=56,cpu=56,mem=190400M,node=1\tolder\n'
+printf '802\tFAILED\torfoz\tacct1\t112\t112\t2026-12-20T10:00:00\t2026-12-20T10:01:00\t2026-12-20T10:02:00\t00:01:00\t01:00:00\t1:0\torfoz4\tbilling=112,cpu=112,node=1\tnewer | with pipe\n'
 """,
     "sinfo": r"""#!/bin/sh
 [ "$1" = -V ] && { echo "slurm 23.02.5"; exit 0; }
@@ -158,7 +158,7 @@ def test_efficiency_summary_and_wait_times(local):
     assert any("busy 32%" in a for a in job["advice"])
     assert any("used 4% of its time limit" in a for a in job["advice"])
     w = call("wait_times", {"days": 7}).structured_content["waits"]
-    assert w == [{"partition": "hamsi", "jobs": "time limit up to 1 hour", "count": 2,
+    assert w == [{"cluster": "arf", "partition": "hamsi", "jobs": "time limit up to 1 hour", "count": 2,
                   "median_wait": "2 min", "longest_wait": "3 min",
                   "shortest_wait": "60 s"}]
     assert call("wait_times", {"days": 0}).is_error
@@ -296,7 +296,9 @@ def test_find_module_and_seff_and_connection(local):
     r = call("job_efficiency", {"job_id": "801"})
     assert "CPU Efficiency" in r.content[0].text
     r = call("check_connection")
-    assert r.structured_content["default_account"] == "acct1"
+    info = r.structured_content["clusters"]
+    assert len(info) == 1 and info[0]["cluster"] == "arf" and info[0]["default_account"] == "acct1"
+    assert "TRUBA_ACC_HOST" in r.structured_content["note"]
 
 
 def test_search_docs_needs_no_cluster():

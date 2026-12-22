@@ -70,8 +70,12 @@ def test_memory_over_node():
 
 def test_arf_acc_and_missing_shebang():
     r = rules.check_script("#SBATCH -p kolyoz-cuda\n./run\n")
-    assert any("ARF-ACC" in p for p in r["problems"])
+    assert r["cluster"] == "arf-acc"
+    assert any("needs --nodes" in p for p in r["problems"])
+    assert any("no GPU is requested" in p for p in r["problems"])
     assert any("interpreter line" in p for p in r["problems"])
+    r = rules.check_script(script("-p hamsi,kolyoz-cuda", "-N 1", "-n 56", "-t 1:00:00"))
+    assert any("two separate clusters" in p for p in r["problems"])
 
 
 def test_explain_reason():
@@ -182,3 +186,69 @@ def test_memory_per_core_raises_the_cores():
     assert "at most 92 GB" in r["warnings"][0]
     r = rules.check_script(script(*MEMORY_CASES[4][0], "-t 1:00:00"))
     assert any("can never start" in p for p in r["problems"])
+
+
+# kolyoz-cuda on ARF-ACC, with sbatch --test-only from a regular account on
+# 2026-12-22: TRUBA's verdict for each (the live tests ask again).
+ACC_CASES = [
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 8", "--gres=gpu:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 1", "--gres=gpu:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 32", "--gres=gpu:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 32", "--gres=gpu:2"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 48", "--gres=gpu:3"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 64", "--gres=gpu:4"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 1", "-c 16", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 4", "-c 4", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-n 16", "--gres=gpu:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gpus=1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gpus-per-node=1"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:h100:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "--cpus-per-gpu=16", "--gres=gpu:1"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 16"], False),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-C H100"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-C H200"], True),
+    (["-p kolyoz-cuda", "-N 2", "--ntasks-per-node=64", "--gres=gpu:4"], True),
+    (["-p kolyoz-cuda", "-N 2", "--ntasks-per-node=16", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-N 2", "-n 32", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-N 1-2", "-n 16", "--gres=gpu:1"], True),
+    (["-p kolyoz-cuda", "-N 1", "-n 80", "--gres=gpu:5"], False),
+    (["-p kolyoz-cuda", "-N 1", "--exclusive", "--gres=gpu:4"], False),
+]
+# CPUs per node after memory on kolyoz-cuda (held jobs, 2026-12-22).
+ACC_MEMORY_CASES = [
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "--mem-per-cpu=20000"], 32),
+    (["-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "--mem=300G"], None),
+]
+
+
+def test_kolyoz_rules_agree_with_truba():
+    for directives, accepted in ACC_CASES:
+        r = rules.check_script(script(*directives, "-t 00:10:00"))
+        assert (r["problems"] == []) is accepted, (directives, r["problems"])
+        assert r["cluster"] == "arf-acc"
+    for directives, cores in ACC_MEMORY_CASES:
+        r = rules.check_script(script(*directives, "-t 00:10:00"))
+        assert r["cpus_per_node_after_memory"] == cores, directives
+    r = rules.check_script(script(*ACC_MEMORY_CASES[1][0], "-t 00:10:00"))
+    assert any("kept as asked at submit" in n for n in r["notes"])
+
+
+def test_kolyoz_details():
+    def check(*d, cluster="arf"):
+        return rules.check_script(script(*d), cluster=cluster)
+    r = check("-N 1", "-n 16", "--gres=gpu:1", "-t 1:00:00", cluster="arf-acc")
+    assert r["problems"] == [] and r["warnings"] == [] and r["cluster"] == "arf-acc"
+    assert any("goes to kolyoz-cuda" in n for n in r["notes"])
+    r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1")
+    assert any("only 2 minutes" in w for w in r["warnings"])
+    r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:h100:1", "-t 1:00:00")
+    assert "-C H100 or -C H200" in r["problems"][0]
+    r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-C A100", "-t 1:00:00")
+    assert any("matches no node" in w for w in r["warnings"])
+    r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-t 1:00:00",
+              "-D /arf/home/x")
+    assert r["problems"] == []
+    r = check("-p kolyoz-cuda", "-N 1", "-n 16", "--gres=gpu:1", "-t 1:00:00", "--mem=2T")
+    assert any("more than a kolyoz-cuda node" in p and "smp" not in p for p in r["problems"])
+    assert rules.cluster_of("kolyoz-cuda") == "arf-acc" and rules.cluster_of("hamsi") == "arf"

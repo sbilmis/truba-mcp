@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 from mcp import Client, StdioServerParameters
 
-from test_rules import GPU_CASES, MEMORY_CASES
+from test_rules import ACC_CASES, ACC_MEMORY_CASES, GPU_CASES, MEMORY_CASES
 from test_server import READ_TOOLS
 from truba_mcp import rules, server
 from truba_mcp import submit as submit_settings
@@ -40,6 +40,8 @@ def live_remote():
         pytest.skip("TRUBA_HOST is not set")
     mp = pytest.MonkeyPatch()
     mp.setattr(server, "remote", Remote(host=host))
+    acc = os.environ.get("TRUBA_ACC_HOST")
+    mp.setattr(server, "acc_remote", Remote(host=acc) if acc else None)
     mp.setenv("TRUBA_DEFAULT_QOS", os.environ.get("TRUBA_DEFAULT_QOS", "normal"))
     yield server.remote
     mp.undo()
@@ -58,6 +60,12 @@ def ok(name, args=None):
     return r.structured_content
 
 
+def ok_text(name, args=None) -> str:
+    r = call(name, args)
+    assert not r.is_error, f"{name} {args}: {r.content[0].text}"
+    return r.content[0].text
+
+
 def err(name, args=None) -> str:
     r = call(name, args)
     assert r.is_error, f"{name} {args} should fail but returned {r.structured_content}"
@@ -72,7 +80,8 @@ def sh(script: str) -> str:
 # --- identity and safety -------------------------------------------------------
 
 def test_logged_in_as_a_normal_user():
-    info = ok("check_connection")
+    info = ok("check_connection")["clusters"][0]
+    assert info["cluster"] == "arf"
     assert info["user"] and info["user"] != "root"
     assert sh("id -u").strip() != "0"
     assert info["login_node"].startswith("arf-ui")
@@ -153,7 +162,8 @@ def test_partitions_are_consistent():
     for name in ("hamsi", "orfoz", "barbun"):
         assert rules.walltime_seconds(parts[name]["time_limit"]) == rules.MAX_WALLTIME_S
     for name, mb in rules.MAX_MEM_PER_CPU_MB.items():
-        assert parts[name]["max_mem_per_cpu_mb"] == str(mb), name
+        if name in parts or rules.cluster_of(name) == "arf":
+            assert parts[name]["max_mem_per_cpu_mb"] == str(mb), name
 
 
 def test_find_module():
@@ -375,7 +385,7 @@ RUN_WAIT_S = 60 * float(os.environ.get("TRUBA_LIVE_RUN_WAIT", "10"))
 PARTITIONS = ["debug", "hamsi", "orfoz", "barbun", "smp", "akya-cuda", "barbun-cuda"]
 RUN_PARTITIONS = [p for p in os.environ.get("TRUBA_LIVE_RUN_PARTITIONS", "").split(",")
                   if p.strip()] or PARTITIONS
-GPU_PARTITIONS = set(rules.GPUS_PER_NODE)
+GPU_PARTITIONS = {p for p in rules.GPUS_PER_NODE if rules.cluster_of(p) == "arf"}
 
 
 def smallest(partition: str) -> tuple[list[str], int]:
@@ -426,7 +436,8 @@ def submit(lines: list[str]) -> dict[str, str]:
 
 def test_every_partition_has_a_test_job():
     # Read-only: when TRUBA adds or removes a partition, the job tests follow.
-    assert {p["partition"] for p in ok("partitions")["partitions"]} == set(PARTITIONS)
+    parts = ok("partitions", {"cluster": "arf"})["partitions"]
+    assert {p["partition"] for p in parts} == set(PARTITIONS)
 
 
 @pytest.fixture(scope="module")
@@ -668,5 +679,120 @@ def test_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch):
             sh(f"squeue -h -j {job_id} -o %i | grep -q . && scancel {job_id}; true")
         assert c["cancelled"] and c["was"]["state"] == "PENDING"
         assert [e["action"] for e in submit_settings.read_log()] == ["submit", "cancel"]
+    finally:
+        server.disable_submit_tools()
+
+
+# --- ARF-ACC (kolyoz-cuda), with TRUBA_ACC_HOST -----------------------------------
+
+needs_acc = pytest.mark.skipif(not os.environ.get("TRUBA_ACC_HOST"),
+                               reason="ARF-ACC tests: set TRUBA_ACC_HOST (cuda-ui)")
+
+
+def sh_acc(script: str) -> str:
+    return asyncio.run(server.acc_remote.run(script)).stdout
+
+
+@needs_acc
+def test_acc_connection_is_a_normal_user_on_the_cuda_cluster():
+    clusters = {c["cluster"]: c for c in ok("check_connection")["clusters"]}
+    acc = clusters["arf-acc"]
+    assert acc["slurm_cluster"] == "cuda" and acc["login_node"] == "cuda-ui"
+    assert acc["user"] == clusters["arf"]["user"] != "root"
+    assert sh_acc("id -u").strip() != "0"
+
+
+@needs_acc
+def test_acc_partition_figures_match_the_rules():
+    parts = {p["partition"]: p for p in ok("partitions", {"cluster": "arf-acc"})["partitions"]}
+    k = parts["kolyoz-cuda"]
+    assert k["cluster"] == "arf-acc"
+    assert k["max_mem_per_cpu_mb"] == str(rules.MAX_MEM_PER_CPU_MB["kolyoz-cuda"])
+    assert k["def_mem_per_cpu_mb"] == str(rules.DEF_MEM_PER_CPU_MB["kolyoz-cuda"])
+    assert rules.walltime_seconds(k["default_time"]) == rules.DEFAULT_TIME_S["kolyoz-cuda"]
+    assert rules.walltime_seconds(k["time_limit"]) == rules.MAX_WALLTIME_S
+    nodes = sh_acc("sinfo -h -p kolyoz-cuda -o '%c %m %G' | sort -u")
+    for line in nodes.splitlines():
+        cpus, mem, gres = line.split()
+        assert int(cpus) == rules.NODE_CORES["kolyoz-cuda"], line
+        assert int(mem) == rules.NODE_MEM_MB["kolyoz-cuda"], line
+        assert int(gres.split(":")[-1]) <= rules.GPUS_PER_NODE["kolyoz-cuda"], line
+    features = sh_acc("sinfo -h -p kolyoz-cuda -o '%f' | sort -u").split()
+    assert set(features) == set(rules.GPU_TYPES["kolyoz-cuda"])
+
+
+@needs_acc
+@pytest.mark.parametrize("directives, accepted", ACC_CASES,
+                         ids=[" ".join(d[1:]) for d, _ in ACC_CASES])
+def test_kolyoz_rules_agree_with_truba(directives, accepted):
+    r = ok("check_job_script", {"script": job(*directives, "-t 00:10:00")})
+    verdict = f"TRUBA said: {r['sbatch_test_only_output']!r}; local problems: {r['problems']}"
+    assert r["cluster"] == "arf-acc"
+    assert r["accepted"] is accepted, verdict
+    assert (r["problems"] == []) is accepted, verdict
+
+
+@needs_acc
+def test_acc_quota_modules_and_queue():
+    text = ok_text("quota", {"cluster": "arf-acc"})
+    assert "Core-hours" in text and "Disk" in text
+    assert ok("find_module", {"name": "nvhpc", "cluster": "arf-acc"})["count"] >= 1
+    jobs = ok("my_jobs")
+    assert set(jobs["clusters"]) == {"arf", "arf-acc"}
+
+
+@needs_jobs
+@needs_acc
+def test_acc_held_job_memory_and_tools(test_dir):
+    # Held jobs on kolyoz-cuda (they never start): the CPUs Slurm sets for
+    # memory, against the rules; the job is found on ARF-ACC by the tools.
+    ids = {}
+    try:
+        for i, (d, _) in enumerate(ACC_MEMORY_CASES):
+            out = sh_acc(f"cd {test_dir} && sbatch --parsable --hold -J mcp-test-acc "
+                         f"-t 00:03:00 -o /dev/null {' '.join(d)} --wrap='sleep 5' 2>&1")
+            ids[i] = out.strip().splitlines()[-1].split(";")[0]
+            assert ids[i].isdigit(), out
+        for i, (d, cores) in enumerate(ACC_MEMORY_CASES):
+            r = ok("job_details", {"job_id": ids[i]})
+            assert r["cluster"] == "arf-acc"
+            j = r["jobs"][0]
+            got = int(j["NumTasks"]) * int(j["CPUs/Task"])
+            assert got == (cores or 16), (d, got)
+            lint = rules.check_script(job(*d, "-t 00:03:00"))
+            assert lint["cpus_per_node_after_memory"] == cores, d
+        mine = {(j["cluster"], j["job_id"]) for j in ok("my_jobs")["jobs"]}
+        assert {("arf-acc", ids[0]), ("arf-acc", ids[1])} <= mine
+        w = ok("why_pending", {"job_id": ids[0]})
+        assert w["jobs"][0]["cluster"] == "arf-acc" and w["jobs"][0]["reason"] == "JobHeldUser"
+    finally:
+        if ids:
+            sh_acc("scancel " + " ".join(ids.values()) + " 2>/dev/null; true")
+
+
+@needs_jobs
+@needs_acc
+def test_acc_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text(
+        '[submit]\npartitions = ["kolyoz-cuda"]\nmax_time = "00:05:00"\nmax_cores = 16\n'
+        'max_gpus = 1\n')
+    monkeypatch.setenv("TRUBA_MCP_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(server, "_session_submits", 0)
+    script = ("#!/bin/bash\n#SBATCH -p kolyoz-cuda\n#SBATCH -J mcp-test-submit\n#SBATCH -N 1\n"
+              "#SBATCH -n 1\n#SBATCH -c 16\n#SBATCH --gres=gpu:1\n#SBATCH -t 00:02:00\n"
+              "#SBATCH --hold\nnvidia-smi -L\n")
+    server.enable_submit_tools()
+    try:
+        r = ok("submit_job", {"script": script, "workdir": f"{test_dir}/submit-acc"})
+        assert r["submitted"] and r["cluster"] == "arf-acc", r
+        job_id = r["job_id"]
+        try:
+            assert sh_acc(f"squeue -h -j {job_id} -o '%P %r'").split() == [
+                "kolyoz-cuda", "JobHeldUser"]
+            c = ok("cancel_job", {"job_id": job_id})
+        finally:
+            sh_acc(f"squeue -h -j {job_id} -o %i | grep -q . && scancel {job_id}; true")
+        assert c["cancelled"] and c["cluster"] == "arf-acc"
     finally:
         server.disable_submit_tools()
