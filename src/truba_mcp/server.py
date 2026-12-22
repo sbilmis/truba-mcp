@@ -16,6 +16,9 @@ Configuration (environment variables):
     TRUBA_DEFAULT_QOS QOS for check_job_script estimates when the call names
                       none (e.g. "normal", to see what a regular user gets
                       from an account with a special QOS)
+    TRUBA_ALLOW_SUBMIT set to 1 to add submit_job, cancel_job and submit_limits;
+                      their limits are in TRUBA_MCP_CONFIG (default
+                      ~/.config/truba-mcp/config.toml)
     TRUBA_MCP_NO_MUX  set to 1 to open a new SSH connection for every call
                       (always so on Windows, whose ssh cannot share one)
 """
@@ -23,6 +26,7 @@ Configuration (environment variables):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import secrets
@@ -35,7 +39,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import analysis, context, rules, webdocs
+from . import analysis, context, rules, submit, webdocs
 from .docs import DocIndex
 from .remote import Remote, RemoteError
 
@@ -57,6 +61,11 @@ how-to questions and policies, and say when an answer comes only from the docs.
 check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
 without submitting; it does not check the account's limit on cores at the same
 time, so compare large requests with quota.
+
+If submit_job and cancel_job are present, the user turned them on. Submit only
+a job the user asked for, after showing the script and check_job_script's
+result; set acknowledge_warnings only when the user agreed to the warnings.
+Cancel only jobs the user named. submit_limits shows what the user allows.
 """
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
@@ -539,8 +548,6 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
 @mcp.tool(annotations=READ_ONLY, description=CHECK_JOB_SCRIPT_DOC)
 async def check_job_script(script: str = "", script_path: str = "",
                            options: dict[str, str] = {}) -> dict[str, Any]:  # noqa: B006 (not changed)
-    if bool(script) == bool(script_path):
-        raise ToolError("Give either script or script_path, not both.")
     opts = dict(options or {})
     default_qos = os.environ.get("TRUBA_DEFAULT_QOS", "").strip()
     if default_qos and "qos" not in opts:
@@ -551,19 +558,31 @@ async def check_job_script(script: str = "", script_path: str = "",
                             + ", ".join(sorted(rules.ALLOWED_OPTIONS)))
         if not rules.OPTION_VALUE.match(str(v)):
             raise ToolError(f"Unusual characters in the value of {k}: {v!r}")
+    script, path = await _script_text(script, script_path)
+    workdir = path.rsplit("/", 1)[0] if path.startswith("/arf/scratch/") else ""
+    return await _check(script, opts, workdir)
 
-    workdir = ""
+
+async def _script_text(script: str, script_path: str) -> tuple[str, str]:
+    """The script's text, and its full path when it was read from TRUBA."""
+    if bool(script) == bool(script_path):
+        raise ToolError("Give either script or script_path, not both.")
+    path = ""
     if script_path:
         f = await _read_remote(script_path, "head", 5000, 256 * 1024)
         if f["binary"]:
             raise ToolError(f"{f['path']} is not a text file.")
-        script = f["content"]
-        if f["path"].startswith("/arf/scratch/"):
-            workdir = f["path"].rsplit("/", 1)[0]
-    assert script is not None
+        if f["size_bytes"] > len(f["content"].encode("utf-8")):
+            raise ToolError(f"{f['path']} is larger than 256 KiB or 5000 lines.")
+        script, path = f["content"], f["path"]
     if len(script) > 256 * 1024:
         raise ToolError("The script is larger than 256 KiB.")
+    return script, path
 
+
+async def _check(script: str, opts: dict[str, str], workdir: str) -> dict[str, Any]:
+    """check_job_script's work: TRUBA's rules, then sbatch --test-only run in
+    workdir (or /arf/scratch/USER when it does not exist yet)."""
     lint = rules.check_script(script, opts)
 
     delim = "TRUBA_MCP_" + secrets.token_hex(8)
@@ -572,7 +591,8 @@ async def check_job_script(script: str = "", script_path: str = "",
     # submit it; otherwise give Slurm a working directory under /arf/scratch,
     # where TRUBA requires jobs to run.
     chdir = "" if "chdir" in lint["directives"] else '--chdir="$wd"'
-    remote_script = f"""wd=${{1:-/arf/scratch/$(id -un)}}
+    remote_script = f"""wd=$1
+[ -n "$wd" ] && [ -d "$wd" ] || wd=/arf/scratch/$(id -un)
 date '+%Y-%m-%dT%H:%M:%S'
 echo "@@SBATCH"
 sbatch --test-only {chdir} {flags} 2>&1 <<'{delim}'
@@ -607,6 +627,7 @@ echo "$rc"
         "sbatch_test_only_output": sbatch_out or err.strip(),
         "problems": lint["problems"], "warnings": lint["warnings"], "notes": notes,
         "request": {"options": lint["directives"], "cpus_per_node": lint["cpus_per_node"],
+                    "cpus_per_node_after_memory": lint["cpus_per_node_after_memory"],
                     "gpus_per_node": lint["gpus_per_node"]},
         "caveat": ("sbatch --test-only does not check how many cores the account may use at "
                    "once: a job larger than that is accepted here but never starts (see "
@@ -741,6 +762,223 @@ async def truba_guide(section: Literal["all", "how-to-work", "where", "partition
     """
     return {"section": section, "checked_on": rules.CHECKED,
             "text": context.section(section)}
+
+
+# --- opt-in: submit and cancel (TRUBA_ALLOW_SUBMIT=1) ---------------------
+
+SUBMITS = ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                          idempotent_hint=False, open_world_hint=True)
+CANCELS = ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                          idempotent_hint=False, open_world_hint=True)
+WORKDIR = re.compile(r"^/arf/scratch/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.+\-]+)*/?$")
+_session_submits = 0
+
+SUBMIT = r"""set -u
+me=$(id -un); root=/arf/scratch/$me
+wd=$1; file=$2; max_queue=$3
+err() { echo "@@ERR"; echo "$*"; exit 0; }
+# The server allows only $root/... without "." or ".." parts; a symbolic link
+# that leads elsewhere is caught after cd.
+case "$wd/" in "$root"/*) ;; *) err "$wd is not under $root";; esac
+n=$(squeue -h -u "$me" -o %i | wc -l)
+[ "$n" -lt "$max_queue" ] || err "you already have $n jobs in the queue; your limit for this tool is $max_queue"
+mkdir -p -- "$wd" || err "cannot create $wd"
+cd -- "$wd" || err "cannot enter $wd"
+here=$(pwd -P)
+case "$here/" in "$root"/*) ;; *) err "$here is not under $root";; esac
+out=$(mktemp)
+if [ -n "$file" ]; then
+    [ -e "$file" ] && err "$here/$file exists already"
+    cat > "$file" <<'@@DELIM@@'
+@@SCRIPT@@
+@@DELIM@@
+    echo "@@FILE"; echo "$here/$file"
+    sbatch --parsable @@FLAGS@@ "$file" > "$out" 2>&1 < /dev/null
+else
+    sbatch --parsable @@FLAGS@@ > "$out" 2>&1 <<'@@DELIM@@'
+@@SCRIPT@@
+@@DELIM@@
+fi
+rc=$?
+echo "@@WD"; echo "$here"
+echo "@@RC"; echo "$rc"
+echo "@@OUT"; cat "$out"; rm -f "$out"
+"""
+
+CANCEL = r"""set -u
+me=$(id -un); id=$1
+err() { echo "@@ERR"; echo "$*"; exit 0; }
+line=$(squeue -h -j "$id" -o '%u|%T|%P|%j' 2>/dev/null | head -n 1)
+[ -n "$line" ] || err "job $id is not in the queue (it has ended, or it is not yours)"
+[ "${line%%|*}" = "$me" ] || err "job $id is not yours"
+echo "@@BEFORE"; echo "$line"
+scancel "$id" 2>&1 < /dev/null; rc=$?
+echo "@@RC"; echo "$rc"
+sleep 2
+echo "@@AFTER"; squeue -h -j "$id" -o '%T' 2>/dev/null | head -n 1
+"""
+
+
+def _limits() -> submit.Limits:
+    try:
+        return submit.load_limits()
+    except (ValueError, OSError) as e:
+        raise ToolError(f"The submit settings could not be read: {e}") from e
+
+
+def _marked(out: str) -> dict[str, str]:
+    return {k: v.strip() for k, v in _sections(out).items()}
+
+
+async def submit_job(script: str = "", script_path: str = "", workdir: str = "",
+                     acknowledge_warnings: bool = False) -> dict[str, Any]:
+    """Submit a job to TRUBA (sbatch). Only for a job the user asked for: show
+    the user the script and check_job_script's result first. The job is
+    checked again here and refused if TRUBA's rules or sbatch --test-only
+    refuse it, or if it is larger than the user's limits (submit_limits).
+
+    script: the job script text; it is saved as a new file in workdir and
+    submitted from there. script_path: a script already on TRUBA under the
+    user's /arf/scratch; it is submitted from its own folder unless workdir is
+    given. workdir: a folder under /arf/scratch/USERNAME (created if missing);
+    for script text the default is /arf/scratch/USERNAME/truba-mcp-jobs/DATE.
+    acknowledge_warnings: set true only after showing the user the check's
+    warnings and the user agreed to submit anyway.
+    """
+    global _session_submits
+    lim = _limits()
+    user = await remote.login_user()
+    script, path = await _script_text(script, script_path)
+    root = f"/arf/scratch/{user}"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    if not workdir:
+        workdir = (path.rsplit("/", 1)[0] if path
+                   else f"{root}/truba-mcp-jobs/{stamp}")
+    workdir = workdir.rstrip("/")
+    if (not WORKDIR.match(workdir + "/") or "/../" in workdir + "/" or "/./" in workdir + "/"
+            or not (workdir == root or workdir.startswith(root + "/"))):
+        raise ToolError(f"workdir must be a folder under {root}; got {workdir!r}.")
+    if path and not path.startswith(root + "/"):
+        raise ToolError(f"script_path must be under {root}; jobs run only from there.")
+
+    opts: dict[str, str] = {}
+    directives = rules.parse_directives(script)
+    if "qos" not in directives:
+        opts["qos"] = lim.qos[0]
+    chdir = directives.get("chdir", "")
+    if chdir and not (chdir.rstrip("/") == root or chdir.startswith(root + "/")):
+        raise ToolError(f"The script's --chdir must be under {root}.")
+    check = await _check(script, opts, chdir or workdir)
+    if check["problems"] or not check["accepted"]:
+        return {"submitted": False, "reason": "The check refused the job; nothing was "
+                "submitted. Fix the problems and check again.", "check": check}
+    if check["warnings"] and not acknowledge_warnings:
+        return {"submitted": False, "reason": "The check has warnings; nothing was "
+                "submitted. Show them to the user; submit again with "
+                "acknowledge_warnings=true only if the user agrees.", "check": check}
+    reasons, request = submit.over_limits(lim, check, _session_submits)
+    if reasons:
+        return {"submitted": False, "reason": "Larger than the user's limits for this tool; "
+                "nothing was submitted. The user can change the limits in "
+                f"{submit.config_path()} (see submit_limits).",
+                "over_limits": reasons, "request": request}
+
+    file = "" if path else f"truba-mcp-{stamp}.sh"
+    flags = [f"--qos={opts['qos']}"] if "qos" in opts else []
+    if path and "job-name" not in directives:
+        name = path.rsplit("/", 1)[-1]
+        if rules.OPTION_VALUE.match(name):
+            flags.append(f"--job-name={name}")
+    delim = "TRUBA_MCP_" + secrets.token_hex(8)
+    body = (SUBMIT.replace("@@DELIM@@", delim).replace("@@FLAGS@@", " ".join(flags))
+            .replace("@@SCRIPT@@", script.rstrip("\n")))
+    out, err, _ = await _run(body, workdir, file, str(lim.max_jobs_in_queue), timeout=90)
+    sec = _marked(out)
+    if "ERR" in sec:
+        raise ToolError(f"Not submitted: {sec['ERR']}")
+    m = re.match(r"(\d+)", sec.get("OUT", ""))
+    entry = {"host": remote.host, "user": user, "workdir": sec.get("WD", workdir),
+             "script_file": sec.get("FILE") or path,
+             "script_sha256": hashlib.sha256(script.encode()).hexdigest(),
+             "request": request, "warnings_acknowledged": check["warnings"]}
+    if sec.get("RC") != "0" or not m:
+        submit.write_log({"action": "submit-failed", **entry,
+                          "sbatch": sec.get("OUT", "") or err.strip()})
+        raise ToolError(f"sbatch refused the job: {sec.get('OUT', '') or err.strip()}")
+    _session_submits += request["jobs"]
+    job_id = m.group(1)
+    submit.write_log({"action": "submit", "job_id": job_id, **entry})
+    return {"submitted": True, "job_id": job_id, "workdir": entry["workdir"],
+            "script_file": entry["script_file"], "request": request,
+            "estimate": check.get("estimate"),
+            "warnings_acknowledged": check["warnings"],
+            "next": f"my_jobs or job_details {job_id} to follow it; cancel_job {job_id} "
+                    "to stop it.",
+            "log": str(submit.log_path())}
+
+
+async def cancel_job(job_id: str) -> dict[str, Any]:
+    """Cancel one of the user's jobs (scancel), by its job ID; only when the user
+    asked for it. One job per call. By default only jobs that submit_job
+    submitted can be cancelled (setting submit.cancel = "own" allows any of the
+    user's jobs).
+    """
+    if not re.fullmatch(r"\d+(_\d+)?", job_id):
+        raise ToolError(f"One job ID, such as 1234567 or 1234567_3; got {job_id!r}.")
+    lim = _limits()
+    if lim.cancel == "submitted-here" and job_id.split("_")[0] not in submit.submitted_here(remote.host):
+        raise ToolError(f"Job {job_id} was not submitted with submit_job, so it is not "
+                        "cancelled here. The user can cancel it with scancel, or allow any "
+                        f'of their jobs with cancel = "own" in {submit.config_path()}.')
+    out, err, _ = await _run(CANCEL, job_id, timeout=60)
+    sec = _marked(out)
+    if "ERR" in sec:
+        raise ToolError(sec["ERR"])
+    before = dict(zip(["user", "state", "partition", "name"], sec.get("BEFORE", "").split("|", 3)))
+    ok = sec.get("RC") == "0"
+    submit.write_log({"action": "cancel" if ok else "cancel-failed", "host": remote.host,
+                      "job_id": job_id, "state_before": before.get("state", "")})
+    if not ok:
+        raise ToolError(f"scancel failed: {err.strip() or sec}")
+    return {"cancelled": True, "job_id": job_id, "was": before,
+            "state_now": sec.get("AFTER") or "no longer in the queue"}
+
+
+async def submit_limits() -> dict[str, Any]:
+    """What submit_job and cancel_job may do: the user's limits (partitions,
+    nodes, cores, GPUs, time, jobs per session, QOS, which jobs may be
+    cancelled), where they are set, and the recent submits and cancels.
+    """
+    lim = _limits()
+    path = submit.config_path()
+    out: dict[str, Any] = {
+        "limits": lim.as_dict(), "settings_file": str(path), "settings_file_exists": path.exists(),
+        "this_session": {"jobs_submitted": _session_submits,
+                         "jobs_left": max(0, lim.max_jobs_per_session - _session_submits)},
+        "log_file": str(submit.log_path()), "recent": submit.read_log()[-10:],
+    }
+    if not path.exists():
+        out["example_settings"] = submit.EXAMPLE
+    return out
+
+
+def enable_submit_tools() -> None:
+    """Add submit_job, cancel_job and submit_limits to the server."""
+    mcp.add_tool(submit_job, annotations=SUBMITS)
+    mcp.add_tool(cancel_job, annotations=CANCELS)
+    mcp.add_tool(submit_limits, annotations=LOCAL_ONLY)
+
+
+def disable_submit_tools() -> None:
+    for name in ("submit_job", "cancel_job", "submit_limits"):
+        try:
+            mcp.remove_tool(name)
+        except Exception:
+            pass
+
+
+if submit.enabled():
+    enable_submit_tools()
 
 
 USAGE = """usage: truba-mcp              run the MCP server on stdio

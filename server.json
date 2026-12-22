@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.sbilmis/truba-mcp",
+  "title": "TRUBA cluster (unofficial)",
+  "description": "Unofficial, user-made: your TRUBA HPC quota, jobs and job-script checks, over SSH as you",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/sbilmis/truba-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "truba-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {"type": "stdio"},
+      "environmentVariables": [
+        {
+          "name": "TRUBA_HOST",
+          "description": "SSH destination: USERNAME@172.16.6.11 or a Host alias (TRUBA VPN needed)",
+          "isRequired": true,
+          "format": "string"
+        },
+        {
+          "name": "TRUBA_DEFAULT_QOS",
+          "description": "QOS for start estimates when a script names none, e.g. normal",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "TRUBA_ALLOW_SUBMIT",
+          "description": "1 adds submit_job and cancel_job, within the limits in TRUBA_MCP_CONFIG; off by default",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "TRUBA_MCP_CONFIG",
+          "description": "Settings file with the submit limits (default ~/.config/truba-mcp/config.toml)",
+          "isRequired": false,
+          "format": "filepath"
+        },
+        {
+          "name": "TRUBA_WEB_DOCS",
+          "description": "0 leaves docs.truba.gov.tr out of search_docs",
+          "isRequired": false,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

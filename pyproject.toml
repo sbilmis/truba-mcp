@@ -1,7 +1,13 @@
 [project]
 name = "truba-mcp"
 version = "0.1.0"
-description = "Read-only MCP server for users of the TRUBA ARF cluster: quota, jobs, partitions, job-script checks and docs search over SSH"
+description = "Unofficial MCP server for users of the TRUBA ARF cluster: quota, jobs, job-script checks, efficiency and docs search, over SSH as your own user"
+keywords = ["mcp", "slurm", "hpc", "truba", "model-context-protocol"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Distributed Computing",
+]
 readme = "MCP.md"
 requires-python = ">=3.11"
 dependencies = ["mcp>=2.4,<3", "certifi"]

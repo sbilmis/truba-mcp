@@ -23,7 +23,9 @@ import pytest
 from mcp import Client, StdioServerParameters
 
 from test_rules import GPU_CASES, MEMORY_CASES
+from test_server import READ_TOOLS
 from truba_mcp import rules, server
+from truba_mcp import submit as submit_settings
 from truba_mcp.remote import Remote, RemoteError
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRUBA_LIVE") != "1",
@@ -336,7 +338,8 @@ def test_calls_are_fast_on_a_warm_connection():
 def test_the_installed_command_over_stdio():
     params = StdioServerParameters(
         command="uv", args=["run", "-q", "--directory", str(REPO), "truba-mcp"],
-        env={**os.environ, "TRUBA_HOST": server.remote.host})
+        env={**{k: v for k, v in os.environ.items() if k != "TRUBA_ALLOW_SUBMIT"},
+             "TRUBA_HOST": server.remote.host})
 
     async def go():
         async with Client(params) as c:
@@ -344,7 +347,7 @@ def test_the_installed_command_over_stdio():
             r = await c.call_tool("check_connection", {}, read_timeout_seconds=120)
             return tools, r
     tools, r = asyncio.run(go())
-    assert len(tools) == 13 and not r.is_error
+    assert {t.name for t in tools} == READ_TOOLS and not r.is_error
 
 
 # --- real jobs, on every partition a regular user can use ------------------------
@@ -634,3 +637,36 @@ def test_a_job_runs_on_every_partition(run_jobs, test_dir, partition):
     if partition in GPU_PARTITIONS:
         assert "GPUs none" not in out and "GPU 0:" in out, out
     assert out.rstrip().endswith("done"), out
+
+
+@needs_jobs
+def test_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch):
+    """The opt-in tools on TRUBA: one held debug job (it never runs), submitted
+    with submit_job and cancelled with cancel_job by its ID."""
+    (tmp_path / "config.toml").write_text(
+        '[submit]\npartitions = ["debug"]\nmax_time = "00:05:00"\nmax_cores = 1\n')
+    monkeypatch.setenv("TRUBA_MCP_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(server, "_session_submits", 0)
+    script = ("#!/bin/bash\n#SBATCH -p debug\n#SBATCH -J mcp-test-submit\n#SBATCH -N 1\n"
+              "#SBATCH -n 1\n#SBATCH -t 00:02:00\n#SBATCH --hold\nhostname\n")
+    workdir = f"{test_dir}/submit"
+    server.enable_submit_tools()
+    try:
+        big = ok("submit_job", {"script": script.replace("-n 1", "-n 2"), "workdir": workdir})
+        assert not big["submitted"] and big["over_limits"] == ["2 cores; at most 1 allowed."]
+        r = ok("submit_job", {"script": script, "workdir": workdir})
+        assert r["submitted"], r
+        job_id = r["job_id"]
+        try:
+            assert sh(f"cat {r['script_file']}") == script
+            line = sh(f"squeue -h -j {job_id} -o '%u %P %r'").split()
+            assert line[1:] == ["debug", "JobHeldUser"]
+            assert "not submitted with submit_job" in err("cancel_job", {"job_id": "1"})
+            c = ok("cancel_job", {"job_id": job_id})
+        finally:
+            sh(f"squeue -h -j {job_id} -o %i | grep -q . && scancel {job_id}; true")
+        assert c["cancelled"] and c["was"]["state"] == "PENDING"
+        assert [e["action"] for e in submit_settings.read_log()] == ["submit", "cancel"]
+    finally:
+        server.disable_submit_tools()

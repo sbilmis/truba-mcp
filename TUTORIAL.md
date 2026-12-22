@@ -1,20 +1,25 @@
 # Tutorial: ask an AI assistant about your TRUBA jobs
 
 This tutorial is for TRUBA users who are new to Slurm or to AI assistants. In
-about 15 minutes you connect Claude Code to your own TRUBA account. You can then
-ask, in plain words, questions like:
+about 15 minutes you connect an AI assistant (Claude Code here; Codex,
+Antigravity and Gemini CLI work the same way) to your own TRUBA account. You
+can then ask, in plain words, questions like:
 
 * How many core-hours do I have left?
 * Will this job script be accepted, and when would it start?
 * Why is my job still waiting?
 * What went wrong with my last job?
+* Do my jobs reserve more cores than they use?
 
 The assistant uses **truba-mcp**, a small program that runs on your computer and
 looks things up on TRUBA over SSH, as you. It can only **look**. It does not
 submit, cancel, delete or change anything, and it never logs in as root. When
-you are ready to run a job, you submit it yourself.
+you are ready to run a job, you submit it yourself. (Submitting through the
+assistant can be turned on later, within limits you set; see
+[MCP.md](MCP.md#submitting-and-cancelling-off-by-default).)
 
-For the full reference, see [MCP.md](MCP.md).
+truba-mcp is an unofficial tool made by a TRUBA user, not by TRUBA. For the
+full reference, see [MCP.md](MCP.md). Türkçesi: [TUTORIAL.tr.md](TUTORIAL.tr.md).
 
 ## 1. What you need
 
@@ -42,8 +47,9 @@ For the full reference, see [MCP.md](MCP.md).
    curl -LsSf https://astral.sh/uv/install.sh | sh
    ```
 
-4. **Claude Code**, or another assistant that supports MCP servers (see
-   [MCP.md](MCP.md) for those).
+4. **Claude Code**, or another assistant that supports MCP servers: Codex,
+   Antigravity (`agy`), Gemini CLI, Claude Desktop (see [MCP.md](MCP.md#install)
+   for their commands).
 
 ## 2. Connect the assistant to TRUBA
 
@@ -68,6 +74,23 @@ Now start `claude` in any folder and ask:
 The assistant answers with your user name, the login node, your default Slurm
 account and the Slurm version. If it reports an error instead, see
 [Troubleshooting](#6-troubleshooting).
+
+Using Codex, Antigravity or Gemini CLI instead? Their commands are in
+[MCP.md](MCP.md#install); everything below works the same.
+
+**Optional: TRUBA's rules in your project folder.** Assistants know Slurm in
+general, and TRUBA differs from it: exact cores per node, GPUs and cores
+counted together, jobs that must run from `/arf/scratch`. With truba-mcp
+connected they can read TRUBA's rules themselves. To give them the rules in a
+folder where you write job scripts, even without truba-mcp, save them there
+once:
+
+```bash
+uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp agents-md > AGENTS.md
+```
+
+Codex and Antigravity read `AGENTS.md` by themselves. For Claude Code, add the
+line `@AGENTS.md` to the folder's `CLAUDE.md`.
 
 ## 3. A first tour
 
@@ -220,16 +243,33 @@ You get the reason in plain words, for example:
 > How efficiently did job 1234567 use its cores?
 
 TRUBA warns users whose jobs use far fewer cores than they reserve, so the last
-question is worth asking after every new kind of job.
+question is worth asking after every new kind of job. For all your recent jobs
+at once (`efficiency_summary`):
 
-**Where do the docs say...?** (`search_docs`: it always knows the `myquota`
-tips, and the TRUBA documentation too if your setup adds it; see
-[MCP.md](MCP.md))
+> Are my jobs of the last month sized well?
+
+You get the core-hours your jobs reserved but left idle, the jobs that wasted
+the most first, and advice for each. Interactive sessions (Open OnDemand
+Jupyter or MATLAB, `srun --pty bash`) often top the list: their cores stay
+reserved while you read or type.
+
+**How long do my jobs really wait?** (`wait_times`)
+
+> How long did my jobs wait on each partition this month?
+
+Slurm's start estimates are often far too pessimistic for small, short jobs;
+your own history is a better guide.
+
+**Where do the docs say...?** (`search_docs`: it searches docs.truba.gov.tr,
+which it copies to your computer the first time and refreshes weekly, and the
+`myquota` tips)
 
 > Are my files in /arf/scratch deleted after some days?
 
 If an answer misses, ask again in other words: the search matches words, so
-"deleted" finds what "kept" does not.
+"deleted" finds what "kept" does not. Much of the documentation is in Turkish,
+and Turkish words find more. Parts of it are older than the rules TRUBA applies
+now; where they differ, `check_job_script` has the current answer.
 
 ## 6. Troubleshooting
 
@@ -250,8 +290,9 @@ claude mcp remove truba -s user
 
 ## What the assistant will not do
 
-* Submit, cancel or change jobs. It can write the `sbatch` or `scancel` command
-  for you to run.
+* Submit, cancel or change jobs, unless you turn that on (and then only
+  within your limits, after the check, and with your approval for each one).
+  It can write the `sbatch` or `scancel` command for you to run.
 * Read files outside your home folder and `/arf/scratch/USERNAME`, or read SSH
   keys, password files and shell history.
 * Log in as root, or as anyone but you.
