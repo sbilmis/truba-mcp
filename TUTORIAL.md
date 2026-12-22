@@ -16,10 +16,10 @@ looks things up on TRUBA over SSH, as you. It can only **look**. It does not
 submit, cancel, delete or change anything, and it never logs in as root. When
 you are ready to run a job, you submit it yourself. (Submitting through the
 assistant can be turned on later, within limits you set; see
-[MCP.md](MCP.md#submitting-and-cancelling-off-by-default).)
+[README](README.md#submitting-and-cancelling-off-by-default).)
 
 truba-mcp is an unofficial tool made by a TRUBA user, not by TRUBA. For the
-full reference, see [MCP.md](MCP.md). Türkçesi: [TUTORIAL.tr.md](TUTORIAL.tr.md).
+full reference, see [README.md](README.md). Türkçesi: [TUTORIAL.tr.md](TUTORIAL.tr.md).
 
 ## 1. What you need
 
@@ -48,7 +48,7 @@ full reference, see [MCP.md](MCP.md). Türkçesi: [TUTORIAL.tr.md](TUTORIAL.tr.m
    ```
 
 4. **Claude Code**, or another assistant that supports MCP servers: Codex,
-   Antigravity (`agy`), Gemini CLI, Claude Desktop (see [MCP.md](MCP.md#install)
+   Antigravity (`agy`), Gemini CLI, Claude Desktop (see [README](README.md#install)
    for their commands).
 
 ## 2. Connect the assistant to TRUBA
@@ -58,7 +58,7 @@ Run this once, with your user name:
 ```bash
 claude mcp add truba --scope user \
   -e TRUBA_HOST=USERNAME@172.16.6.11 \
-  -- uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  -- uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 ```
 
 Check it:
@@ -76,7 +76,7 @@ account and the Slurm version. If it reports an error instead, see
 [Troubleshooting](#6-troubleshooting).
 
 Using Codex, Antigravity or Gemini CLI instead? Their commands are in
-[MCP.md](MCP.md#install); everything below works the same.
+[README](README.md#install); everything below works the same.
 
 Does your project have access to ARF-ACC (kolyoz-cuda, H100 and H200 GPUs)?
 Log in once with `ssh USERNAME@172.16.6.16`, then add
@@ -93,7 +93,7 @@ folder where you write job scripts, even without truba-mcp, save them there
 once:
 
 ```bash
-uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp agents-md > AGENTS.md
+uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp agents-md > AGENTS.md
 ```
 
 Codex and Antigravity read `AGENTS.md` by themselves. For Claude Code, add the

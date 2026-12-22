@@ -18,11 +18,11 @@ Yalnızca **bakar**: iş göndermez, iptal etmez, hiçbir şeyi silmez ya da
 değiştirmez, root olarak asla bağlanmaz. Bir işi çalıştırmaya hazır olduğunuzda
 onu siz gönderirsiniz. Asistanın iş göndermesi sonradan, sizin koyduğunuz
 sınırlar içinde açılabilir; bkz.
-[MCP.md](MCP.md#submitting-and-cancelling-off-by-default).
+[README](README.md#submitting-and-cancelling-off-by-default).
 
 truba-mcp resmî bir TRUBA aracı değildir: TRUBA tarafından değil, bir TRUBA
 kullanıcısı tarafından yazılmıştır. Ayrıntılı başvuru belgesi
-[MCP.md](MCP.md)'dir (İngilizce). English: [TUTORIAL.md](TUTORIAL.md).
+[README.md](README.md)'dir (İngilizce). English: [TUTORIAL.md](TUTORIAL.md).
 
 ## 1. Gerekenler
 
@@ -52,7 +52,7 @@ kullanıcısı tarafından yazılmıştır. Ayrıntılı başvuru belgesi
 
 4. **Claude Code** ya da MCP sunucularını destekleyen başka bir asistan:
    Codex, Antigravity (`agy`), Gemini CLI, Claude Desktop. Bunların komutları
-   [MCP.md](MCP.md#install)'de.
+   [README](README.md#install)'de.
 
 ## 2. Asistanı TRUBA'ya bağlayın
 
@@ -61,7 +61,7 @@ Kullanıcı adınızla bir kez çalıştırın:
 ```bash
 claude mcp add truba --scope user \
   -e TRUBA_HOST=USERNAME@172.16.6.11 \
-  -- uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  -- uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 ```
 
 Kontrol edin:
@@ -79,7 +79,7 @@ Slurm sürümünü söyler. Bunun yerine bir hata bildirirse
 [Sorun giderme](#6-sorun-giderme) bölümüne bakın.
 
 Codex, Antigravity ya da Gemini CLI mı kullanıyorsunuz? Komutları
-[MCP.md](MCP.md#install)'de; aşağıdakilerin hepsi aynı şekilde çalışır.
+[README](README.md#install)'de; aşağıdakilerin hepsi aynı şekilde çalışır.
 
 Projenizin ARF-ACC'ye (kolyoz-cuda, H100 ve H200 GPU'lar) erişimi var mı?
 Önce bir kez `ssh USERNAME@172.16.6.16` ile bağlanın, sonra yukarıdaki komuta
@@ -99,7 +99,7 @@ iş betiği yazdığınız bir klasörde, truba-mcp olmadan da bulunması için 
 oraya bir kez kaydedin:
 
 ```bash
-uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp agents-md > AGENTS.md
+uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp agents-md > AGENTS.md
 ```
 
 Codex ve Antigravity `AGENTS.md` dosyasını kendiliğinden okur. Claude Code

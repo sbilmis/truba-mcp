@@ -82,14 +82,14 @@ first (`ssh USERNAME@172.16.6.11`) so that SSH knows the host key. Replace
 ```bash
 claude mcp add truba --scope user \
   -e TRUBA_HOST=USERNAME@172.16.6.11 \
-  -- uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  -- uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 ```
 
 **Codex** (CLI and app)
 
 ```bash
 codex mcp add truba --env TRUBA_HOST=USERNAME@172.16.6.11 \
-  -- uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  -- uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 ```
 
 Codex waits only 10 seconds for a server to start and 60 seconds for a call.
@@ -100,7 +100,7 @@ wrote:
 ```toml
 [mcp_servers.truba]
 command = "uvx"
-args = ["--from", "git+https://github.com/sbilmis/truba-tools", "truba-mcp"]
+args = ["--from", "git+https://github.com/sbilmis/truba-mcp", "truba-mcp"]
 startup_timeout_sec = 120
 tool_timeout_sec = 300
 
@@ -112,7 +112,7 @@ TRUBA_HOST = "USERNAME@172.16.6.11"
 
 ```bash
 agy mcp add --env TRUBA_HOST=USERNAME@172.16.6.11 truba \
-  -- uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  -- uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 ```
 
 Options go before the name `truba`. The setting is saved in
@@ -122,7 +122,7 @@ Options go before the name `truba`. The setting is saved in
 
 ```bash
 gemini mcp add --scope user -e TRUBA_HOST=USERNAME@172.16.6.11 --timeout 300000 \
-  truba uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp
+  truba uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp
 gemini mcp list        # truba: Connected
 ```
 
@@ -133,7 +133,7 @@ gemini mcp list        # truba: Connected
   "mcpServers": {
     "truba": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/sbilmis/truba-tools", "truba-mcp"],
+      "args": ["--from", "git+https://github.com/sbilmis/truba-mcp", "truba-mcp"],
       "env": {"TRUBA_HOST": "USERNAME@172.16.6.11"}
     }
   }
@@ -215,7 +215,7 @@ truba-mcp carries these rules as a short Markdown file. Each rule is marked
 "docs" when it comes from the documentation. Save the file in a project folder:
 
 ```bash
-uvx --from git+https://github.com/sbilmis/truba-tools truba-mcp agents-md > AGENTS.md
+uvx --from git+https://github.com/sbilmis/truba-mcp truba-mcp agents-md > AGENTS.md
 ```
 
 (or copy [context/TRUBA-AGENTS.md](context/TRUBA-AGENTS.md)). It works even
@@ -347,3 +347,12 @@ All test jobs use QOS normal and the folder `/arf/scratch/USERNAME/truba-mcp-tes
 
 `server.json` describes the server for the MCP registry. It is a draft, to be
 published with the PyPI package.
+
+`bin/myquota` is a copy of the `myquota` command from
+[truba-tools](https://github.com/sbilmis/truba-tools); the `quota` tool runs it
+on the cluster. Update the copy when `myquota` changes there.
+
+## License
+
+[MIT](LICENSE). Unofficial and made by a TRUBA user; not made, checked or
+supported by TRUBA or TÜBİTAK ULAKBİM.

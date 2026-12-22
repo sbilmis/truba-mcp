@@ -408,8 +408,8 @@ def test_default_qos_is_used_unless_the_call_names_one(local, monkeypatch):
     script = "#!/bin/bash\n#SBATCH -p orfoz\n#SBATCH --ntasks-per-node=112\n#SBATCH -t 1:00:00\nx\n"
     r = call("check_job_script", {"script": script})
     assert r.structured_content["qos_used"] == "normal" and "--qos=normal" in log.read_text()
-    r = call("check_job_script", {"script": script, "options": {"qos": "admin"}})
-    assert r.structured_content["qos_used"] == "admin" and "--qos=admin" in log.read_text()
+    r = call("check_job_script", {"script": script, "options": {"qos": "special"}})
+    assert r.structured_content["qos_used"] == "special" and "--qos=special" in log.read_text()
     monkeypatch.delenv("TRUBA_DEFAULT_QOS")
     r = call("check_job_script", {"script": script})
     assert r.structured_content["qos_used"] == "account default"
