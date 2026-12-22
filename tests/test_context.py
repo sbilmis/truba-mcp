@@ -59,3 +59,9 @@ def test_cli_prints_it():
     r = subprocess.run([sys.executable, "-m", "truba_mcp", "nonsense"],
                        capture_output=True, text=True)
     assert r.returncode == 2 and "agents-md" in r.stderr + r.stdout
+
+
+def test_tutorials_carry_the_gpu_logging_lines_as_the_server_writes_them():
+    root = Path(__file__).resolve().parent.parent
+    for name in ("TUTORIAL.md", "TUTORIAL.tr.md"):
+        assert rules.GPU_LOG_BLOCK in (root / name).read_text(encoding="utf-8"), name

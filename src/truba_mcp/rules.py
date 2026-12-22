@@ -251,8 +251,7 @@ def cores_after_memory(opts: dict[str, str], partition: str | None,
 GPU_SIGNS = re.compile(
     r"--nv\b|cuda|nvhpc|nvidia|gpu|torch|tensorflow|keras|\bjax\b|cupy|rapids|vllm|"
     r"deepspeed|accelerate|lightning|transformers|pmemd|\bgmx|gromacs|alphafold|"
-    r"colabfold|\bnemo\b|namd|lammps|\blmp\b|vasp|amber|\bopenmm|cryosparc|relion|"
-    r"gpu-usage-", re.I)
+    r"colabfold|\bnemo\b|namd|lammps|\blmp\b|vasp|amber|\bopenmm|cryosparc|relion", re.I)
 MULTI_GPU_SIGNS = re.compile(
     r"torchrun|torch\.distributed|accelerate\s+launch|deepspeed|horovodrun|\bmpirun\b|"
     r"\bmpiexec\b|\bsrun\b|nproc_per_node|-ntmpi|-gpu_id|CUDA_VISIBLE_DEVICES|"
@@ -290,10 +289,16 @@ truba_mcp_gpu_summary() {
 trap truba_mcp_gpu_summary EXIT"""
 
 
+# The GPU logging lines in a script (added by submit_job or copied by the user):
+# left out when the script's own commands are judged, as they call nvidia-smi.
+GPU_LOG_LINES = re.compile(r"(?ms)^TRUBA_MCP_GPU_LOG=.*?^trap truba_mcp_gpu_summary EXIT[^\n]*$")
+
+
 def script_body(script: str) -> list[str]:
-    """The script's command lines (after the #SBATCH block), without comments."""
+    """The script's command lines (after the #SBATCH block), without comments
+    and without the GPU logging lines."""
     lines, in_header = [], True
-    for raw in script.splitlines():
+    for raw in GPU_LOG_LINES.sub("", script).splitlines():
         line = raw.strip()
         if in_header and (not line or line.startswith("#")):
             continue

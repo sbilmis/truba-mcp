@@ -225,7 +225,7 @@ The check gives hints when the script shows signs of this. For example, it
 reserves a GPU but nothing in it (no CUDA module, no `--nv`, no GPU library in
 the Python files it runs) points to GPU use. If you get such a hint and your
 program does use the GPU, say so and go on. If you are not sure, run it once
-and ask, as in the next section.
+and ask, as in the [GPU example](#example-a-gpu-job-on-akya-cuda) below.
 
 When you are happy, submit it yourself from a TRUBA terminal:
 
@@ -278,22 +278,10 @@ reserved while you read or type.
 
 > Is job 1234567 using its GPUs?
 
-While the job runs, the assistant looks at its GPUs from inside the job and
-tells you how busy each one is. A GPU with no program memory on it is running
-nothing. Ask a few minutes after the start, once the program is past its
-setup.
-
-After the job ends it is harder, because TRUBA does not record how busy GPUs
-were. Ask the assistant for the GPU logging lines (`truba_guide`, section
-`using-what-you-reserve`) and put them after the `#SBATCH` lines of your GPU
-jobs. They write the GPU use every 30 seconds to `gpu-usage-JOBID.csv`, and
-put a line like this at the end of the job's output:
-
-```text
-truba-mcp: GPU 0 was busy 0% on average (4 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
-```
-
-`job_usage` reads the file and warns you about any GPU that sat idle.
+You can ask while the job runs or after it has ended, on ARF (akya-cuda,
+barbun-cuda, the GPU nodes of debug) and on ARF-ACC. The
+[example below](#example-a-gpu-job-on-akya-cuda) goes through it step by
+step.
 
 **How long do my jobs really wait?** (`wait_times`)
 
@@ -312,6 +300,105 @@ If an answer misses, ask again in other words: the search matches words, so
 "deleted" finds what "kept" does not. Much of the documentation is in Turkish,
 and Turkish words find more. Parts of it are older than the rules TRUBA applies
 now; where they differ, `check_job_script` has the current answer.
+
+### Example: a GPU job on akya-cuda
+
+Say you train a model with PyTorch on one GPU of akya-cuda. Your script,
+`/arf/scratch/USERNAME/train/train.slurm`:
+
+```bash
+#!/bin/bash
+#SBATCH -p akya-cuda
+#SBATCH -J train
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -c 10                  # akya-cuda: exactly 10 cores for each GPU
+#SBATCH --gres=gpu:1
+#SBATCH -t 04:00:00
+#SBATCH -o train-%j.out
+
+# truba-mcp: log GPU use every 30 s; print a summary when the script ends
+TRUBA_MCP_GPU_LOG="$PWD/gpu-usage-$SLURM_JOB_ID.csv"
+TRUBA_MCP_GPU_PID=$(nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits -l 30 > "$TRUBA_MCP_GPU_LOG" 2>/dev/null & echo $!)
+truba_mcp_gpu_summary() {
+  kill "$TRUBA_MCP_GPU_PID" 2>/dev/null
+  awk -F', *' '$3 ~ /^[0-9]+$/ { if (!($2 in n)) k++; n[$2]++; s[$2] += $3; if ($4 > m[$2]) m[$2] = $4; t[$2] = $5 }
+    END { for (g in n) { a = s[g] / n[g]; printf "truba-mcp: GPU %s was busy %.0f%% on average (%d looks, every 30 s), memory up to %.1f of %.0f GiB%s\n", g, a, n[g], m[g] / 1024, t[g] / 1024, (m[g] < 100 ? " - nothing ran on it" : (a < 10 ? " - it sat mostly idle" : "")) }
+          if (!k) print "truba-mcp: no GPU use was recorded" }' "$TRUBA_MCP_GPU_LOG" 2>/dev/null
+}
+trap truba_mcp_gpu_summary EXIT
+
+# Load your Python environment with PyTorch here.
+python train.py
+```
+
+The lines from `# truba-mcp:` to `trap` are the **GPU logging lines**. TRUBA
+does not record how busy a GPU was, so these lines record it for your job:
+* every 30 seconds they write the GPU's use to `gpu-usage-JOBID.csv` in the
+  job's folder;
+* when the job ends they add a one-line summary to its output.
+
+Copy them from here, or ask the assistant for them ("Give me the GPU logging
+lines"). They go right after the `#SBATCH` lines. If the assistant submits
+the job for you (`submit_job`), it adds them itself.
+
+**1. Before submitting**
+
+> Check /arf/scratch/USERNAME/train/train.slurm before I submit it.
+
+Besides TRUBA's rules, the check looks for signs that the job uses its GPU,
+in the script and in `train.py`. If `train.py` imports `torch`, that is
+enough. If nothing points to a GPU, the assistant tells you before you
+submit.
+
+**2. While it runs**
+
+Wait a few minutes, until the program is past its setup, and ask:
+
+> Is job 1234567 using its GPU?
+
+The assistant runs `nvidia-smi` inside your job and answers, for example:
+
+> Job 1234567 is running on akya9 with 1 GPU and 10 cores. GPU 0 is 0% busy
+> and no program has memory on it: nothing runs on the GPU. The job reserves
+> a GPU it does not use.
+
+A GPU with no program memory on it is running nothing. A GPU that is not
+busy at one look may be waiting for data; ask again a minute later.
+
+**3. After it ends**
+
+The last line of `train-1234567.out` (a 4-hour job, so 480 looks):
+
+```text
+truba-mcp: GPU 0 was busy 0% on average (480 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
+```
+
+Ask:
+
+> Did job 1234567 use its GPU?
+
+The assistant reads `gpu-usage-1234567.csv` and warns: no program had memory
+on the GPU, so the job did not use it.
+
+**4. Find the cause**
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| GPU 0% busy, no memory on it | PyTorch without CUDA support, or the model and data are never moved to the GPU | In the job, `python -c "import torch; print(torch.cuda.is_available())"` must print `True`. Move the model and data to the GPU with `.to("cuda")` |
+| The same, with a container | The container was started without `--nv`, so it cannot see the GPU | `apptainer exec --nv IMAGE ...` |
+| Two GPUs: one busy, the other with no memory | The program uses only the first GPU | Start one process per GPU (`torchrun --nproc_per_node=2 train.py`), or ask for 1 GPU and 10 cores |
+| Memory on the GPU, but low use | Data loading cannot keep up | More data-loader workers (`num_workers`); data on the node's local `/tmp` |
+
+**Without the logging lines**, the assistant still knows a finished akya-cuda
+job had GPUs. Each GPU comes with exactly 10 cores there, so a 20-core job had
+2 GPUs; on barbun-cuda it is 20 cores per GPU. It can show how busy the cores
+were, but not the GPUs. On debug, which runs both CPU and GPU jobs, not even
+the number of GPUs is known afterwards.
+
+Low core use is normal in a GPU job: the cores come with the GPU, so the
+assistant does not ask you to cut them. On ARF-ACC (kolyoz-cuda) all of this
+works the same way, with 16 cores for each GPU.
 
 ## 6. Troubleshooting
 

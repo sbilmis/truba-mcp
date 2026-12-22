@@ -239,8 +239,8 @@ Betikte bunun izleri varsa kontrol ipuçları verir. Örneğin betik bir GPU
 ayırıyor, ama içinde GPU kullanımına işaret eden hiçbir şey yok (CUDA modülü
 yok, `--nv` yok, çalıştırdığı Python dosyalarında GPU kütüphanesi yok). Böyle
 bir ipucu aldığınızda programınız GPU'yu gerçekten kullanıyorsa bunu söyleyip
-devam edin. Emin değilseniz işi bir kez çalıştırıp sonraki bölümdeki gibi
-sorun.
+devam edin. Emin değilseniz işi bir kez çalıştırıp aşağıdaki
+[GPU örneğindeki](#örnek-akya-cudada-bir-gpu-işi) gibi sorun.
 
 Betikten memnun kaldığınızda onu bir TRUBA terminalinden kendiniz gönderin:
 
@@ -294,23 +294,9 @@ kalır.
 
 > 1234567 numaralı iş GPU'larını kullanıyor mu?
 
-İş çalışırken asistan GPU'lara işin içinden bakar ve her birinin ne kadar
-meşgul olduğunu söyler. Üzerinde hiçbir programın belleği olmayan bir GPU'da
-hiçbir şey çalışmıyordur. Program hazırlık aşamasını geçsin diye işin
-başlamasından birkaç dakika sonra sorun.
-
-İş bittikten sonra bu daha zordur, çünkü TRUBA GPU'ların ne kadar meşgul
-olduğunu kaydetmez. Asistandan GPU kayıt satırlarını isteyin (`truba_guide`,
-`using-what-you-reserve` bölümü) ve bunları GPU işlerinizin `#SBATCH`
-satırlarından sonra ekleyin. Bu satırlar GPU kullanımını 30 saniyede bir
-`gpu-usage-JOBID.csv` dosyasına yazar ve işin çıktısının sonuna şöyle bir
-satır ekler:
-
-```text
-truba-mcp: GPU 0 was busy 0% on average (4 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
-```
-
-`job_usage` bu dosyayı okur ve boşta kalan her GPU için sizi uyarır.
+Bunu iş çalışırken de, bittikten sonra da sorabilirsiniz. ARF'de (akya-cuda,
+barbun-cuda, debug'ın GPU düğümleri) de, ARF-ACC'de de çalışır.
+[Aşağıdaki örnek](#örnek-akya-cudada-bir-gpu-işi) adım adım gösterir.
 
 **İşlerim gerçekte ne kadar bekliyor?** (`wait_times`)
 
@@ -328,6 +314,108 @@ Yanıt isabet etmezse başka sözcüklerle yeniden sorun: arama sözcükleri
 eşleştirir. Belgelerin çoğu Türkçedir. Bazı bölümleri TRUBA'nın bugün
 uyguladığı kurallardan eskidir. İkisi ayrıştığında güncel yanıt
 `check_job_script`'tedir.
+
+### Örnek: akya-cuda'da bir GPU işi
+
+Diyelim ki akya-cuda'da tek GPU ile PyTorch kullanarak bir model eğitiyorsunuz.
+Betiğiniz `/arf/scratch/USERNAME/train/train.slurm`:
+
+```bash
+#!/bin/bash
+#SBATCH -p akya-cuda
+#SBATCH -J train
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -c 10                  # akya-cuda: her GPU için tam 10 çekirdek
+#SBATCH --gres=gpu:1
+#SBATCH -t 04:00:00
+#SBATCH -o train-%j.out
+
+# truba-mcp: log GPU use every 30 s; print a summary when the script ends
+TRUBA_MCP_GPU_LOG="$PWD/gpu-usage-$SLURM_JOB_ID.csv"
+TRUBA_MCP_GPU_PID=$(nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits -l 30 > "$TRUBA_MCP_GPU_LOG" 2>/dev/null & echo $!)
+truba_mcp_gpu_summary() {
+  kill "$TRUBA_MCP_GPU_PID" 2>/dev/null
+  awk -F', *' '$3 ~ /^[0-9]+$/ { if (!($2 in n)) k++; n[$2]++; s[$2] += $3; if ($4 > m[$2]) m[$2] = $4; t[$2] = $5 }
+    END { for (g in n) { a = s[g] / n[g]; printf "truba-mcp: GPU %s was busy %.0f%% on average (%d looks, every 30 s), memory up to %.1f of %.0f GiB%s\n", g, a, n[g], m[g] / 1024, t[g] / 1024, (m[g] < 100 ? " - nothing ran on it" : (a < 10 ? " - it sat mostly idle" : "")) }
+          if (!k) print "truba-mcp: no GPU use was recorded" }' "$TRUBA_MCP_GPU_LOG" 2>/dev/null
+}
+trap truba_mcp_gpu_summary EXIT
+
+# PyTorch kurulu Python ortamınızı burada yükleyin.
+python train.py
+```
+
+`# truba-mcp:` satırından `trap` satırına kadar olanlar **GPU kayıt
+satırlarıdır**. TRUBA bir GPU'nun ne kadar meşgul olduğunu kaydetmez; bu
+satırlar işiniz için bunu kaydeder:
+* GPU kullanımını 30 saniyede bir işin klasöründeki `gpu-usage-JOBID.csv`
+  dosyasına yazarlar;
+* iş bitince çıktısına tek satırlık bir özet eklerler.
+
+Onları buradan kopyalayın ya da asistandan isteyin ("GPU kayıt satırlarını
+ver"). `#SBATCH` satırlarının hemen arkasına gelirler. İşi asistan
+gönderiyorsa (`submit_job`) onları kendisi ekler.
+
+**1. Göndermeden önce**
+
+> /arf/scratch/USERNAME/train/train.slurm dosyasını göndermeden önce kontrol et.
+
+Kontrol TRUBA kurallarının yanında işin GPU'sunu kullandığına dair izlere de
+bakar; hem betikte hem `train.py`'de. `train.py` `torch`'u içe aktarıyorsa
+bu yeterlidir. Hiçbir şey GPU'ya işaret etmiyorsa asistan bunu gönderimden
+önce söyler.
+
+**2. Çalışırken**
+
+Program hazırlık aşamasını geçsin diye birkaç dakika bekleyip sorun:
+
+> 1234567 numaralı iş GPU'sunu kullanıyor mu?
+
+Asistan işinizin içinde `nvidia-smi` çalıştırır ve örneğin şöyle yanıt verir:
+
+> 1234567 numaralı iş akya9'da 1 GPU ve 10 çekirdekle çalışıyor. GPU 0 %0
+> meşgul ve üzerinde hiçbir programın belleği yok: GPU'da hiçbir şey
+> çalışmıyor. İş kullanmadığı bir GPU'yu ayırıyor.
+
+Üzerinde hiçbir programın belleği olmayan bir GPU'da hiçbir şey çalışmıyordur.
+Tek bir bakışta meşgul görünmeyen bir GPU veri bekliyor olabilir; bir dakika
+sonra yeniden sorun.
+
+**3. Bittikten sonra**
+
+`train-1234567.out` dosyasının son satırı (4 saatlik bir iş, yani 480 bakış):
+
+```text
+truba-mcp: GPU 0 was busy 0% on average (480 looks, every 30 s), memory up to 0.0 of 16 GiB - nothing ran on it
+```
+
+Sorun:
+
+> 1234567 numaralı iş GPU'sunu kullandı mı?
+
+Asistan `gpu-usage-1234567.csv` dosyasını okur ve uyarır: GPU'da hiçbir
+programın belleği olmadı, yani iş GPU'yu kullanmadı.
+
+**4. Nedeni bulun**
+
+| Gördüğünüz | Olası neden | Yapılacak |
+| --- | --- | --- |
+| GPU %0 meşgul, üzerinde bellek yok | CUDA desteği olmayan bir PyTorch, ya da model ve veri hiç GPU'ya taşınmıyor | İşin içinde `python -c "import torch; print(torch.cuda.is_available())"` komutu `True` yazmalı. Modeli ve veriyi `.to("cuda")` ile GPU'ya taşıyın |
+| Aynısı, bir konteynerle | Konteyner `--nv` olmadan başlatılmış, GPU'yu göremiyor | `apptainer exec --nv IMAGE ...` |
+| İki GPU: biri meşgul, diğerinde bellek yok | Program yalnızca ilk GPU'yu kullanıyor | Her GPU için bir süreç başlatın (`torchrun --nproc_per_node=2 train.py`) ya da 1 GPU ve 10 çekirdek isteyin |
+| GPU'da bellek var, kullanım düşük | Veri yükleme yetişemiyor | Daha çok veri yükleyici işçisi (`num_workers`); veriyi düğümün yerel `/tmp` alanına alın |
+
+**Kayıt satırları olmadan** da asistan, biten bir akya-cuda işinin GPU'su
+olduğunu bilir. Orada her GPU ile tam 10 çekirdek gelir, yani 20 çekirdekli bir
+işin 2 GPU'su vardı; barbun-cuda'da GPU başına 20 çekirdektir. Çekirdeklerin ne
+kadar meşgul olduğunu gösterebilir, ama GPU'larınkini gösteremez. Hem CPU hem
+GPU işlerinin çalıştığı debug'da ise iş bittikten sonra GPU sayısı bile
+bilinmez.
+
+Bir GPU işinde düşük çekirdek kullanımı olağandır: çekirdekler GPU ile gelir,
+bu yüzden asistan onları azaltmanızı istemez. ARF-ACC'de (kolyoz-cuda) her
+şey aynı şekilde çalışır, yalnızca GPU başına 16 çekirdekle.
 
 ## 6. Sorun giderme
 

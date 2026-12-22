@@ -304,6 +304,14 @@ def test_several_gpus_and_tasks_hints():
         "akya-cuda", "hamsi") + "python x.py\n")["resource_use"] == []
 
 
+def test_gpu_log_lines_do_not_count_as_gpu_use():
+    with_log = rules.add_gpu_log(GPU_JOB + "python train.py\n")
+    r = rules.check_script(with_log)
+    assert len(r["resource_use"]) == 1 and r["resource_use"][0].startswith(rules.NO_GPU_SIGN)
+    assert rules.script_body(with_log) == ["python train.py"]
+    assert rules.program_files(with_log) == ["train.py"]
+
+
 def test_program_files():
     script = GPU_JOB + ("srun python3 -u train.py --epochs 3\nbash ./post.sh\n./run_all\n"
                         "python -m pkg.main\npython ../up.py\n")
