@@ -352,6 +352,15 @@ published with the PyPI package.
 [truba-tools](https://github.com/sbilmis/truba-tools); the `quota` tool runs it
 on the cluster. Update the copy when `myquota` changes there.
 
+## Contact
+
+Questions, bugs and ideas: open an issue in this repository. Please include
+the assistant you use (Claude Code, Codex, ...), your operating system and the
+error text, but not your password or private keys. You can also reach the
+author through [sbilmis.org](https://sbilmis.org). For TRUBA itself (accounts,
+quota, the cluster), write to trubadestek@tubitak.gov.tr: truba-mcp is not an
+official TRUBA service.
+
 ## License
 
 [MIT](LICENSE). Unofficial and made by a TRUBA user; not made, checked or
