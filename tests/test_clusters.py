@@ -246,8 +246,10 @@ USAGE_ACCT = (
 def test_job_usage_running_gpu_job(both):
     (both / "acc" / "sacct").write_text(sacct_stub(USAGE_ACCT))
     (both / "acc" / "squeue").write_text("#!/bin/sh\necho 'RUNNING|gres:gpu:2|1'\n")
+    # Like Slurm 23.02's sstat: no --delimiter option, "|" with -P.
     (both / "acc" / "sstat").write_text(
-        "#!/bin/sh\nprintf '1724700.batch\\tcpu=05:20:00,mem=1G\\n'\n")
+        "#!/bin/sh\ncase \"$*\" in *--delimiter*) echo 'sstat: unrecognized option' >&2; "
+        "exit 1 ;; esac\nprintf '1724700.batch|cpu=05:20:00,mem=1G\\n'\n")
     (both / "acc" / "srun").write_text(
         "#!/bin/sh\necho 'kolyoz9, 0, 97, 30210, 81559'\necho 'kolyoz9, 1, 0, 0, 81559'\n")
     for f in ("sstat", "srun"):

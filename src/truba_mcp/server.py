@@ -606,7 +606,8 @@ echo "@@SQUEUE"
 q=$(squeue -h -j "$raw" -o '%T|%b|%D' 2>/dev/null); echo "$q"
 if [ "${q%%|*}" = RUNNING ]; then
   echo "@@SSTAT"
-  sstat -a -j "$raw" -n -P --delimiter=$'\t' -o JobID,TRESUsageInTot 2>/dev/null
+  # sstat (Slurm 23.02) has no --delimiter, unlike sacct: -P gives "|".
+  sstat -a -j "$raw" -n -P -o JobID,TRESUsageInTot 2>/dev/null | tr '|' '\t'
   case "$q" in *gpu*)
     echo "@@GPUNOW"
     n=${q##*|}
