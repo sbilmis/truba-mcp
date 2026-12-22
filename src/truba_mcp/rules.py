@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import re
 
+# When the rules below were last checked on TRUBA from a regular user account.
+CHECKED = "2026-12-22"
+
 # Cores per node TRUBA accepts (myquota tip; job_submit.lua enforces it).
 CORES_PER_NODE = {"hamsi": {56}, "orfoz": {56, 112}, "barbun": {20, 40}}
 # GPU partitions: TRUBA's submit check wants exactly this many cores per GPU on

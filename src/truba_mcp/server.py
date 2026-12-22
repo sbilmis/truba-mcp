@@ -8,12 +8,16 @@ searches the TRUBA documentation kept on this computer.
 Configuration (environment variables):
     TRUBA_HOST        SSH destination, e.g. USERNAME@172.16.6.11 or an alias
                       from ~/.ssh/config (default 172.16.6.11, arf-ui1)
-    TRUBA_DOCS        documentation to search: files, folders or globs,
-                      separated by ":" (the myquota tips are always included)
+    TRUBA_DOCS        more documentation to search: files, folders or globs,
+                      separated by ":" (the myquota tips and a copy of
+                      docs.truba.gov.tr are always included)
+    TRUBA_WEB_DOCS    set to 0 to leave docs.truba.gov.tr out of search_docs
+    TRUBA_DOCS_CACHE  where that copy is kept (default: the user cache folder)
     TRUBA_DEFAULT_QOS QOS for check_job_script estimates when the call names
                       none (e.g. "normal", to see what a regular user gets
                       from an account with a special QOS)
     TRUBA_MCP_NO_MUX  set to 1 to open a new SSH connection for every call
+                      (always so on Windows, whose ssh cannot share one)
 """
 
 from __future__ import annotations
@@ -31,15 +35,20 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import rules
+from . import analysis, context, rules, webdocs
 from .docs import DocIndex
 from .remote import Remote, RemoteError
 
 INSTRUCTIONS = """\
 Tools for the TRUBA ARF cluster (Turkey's national HPC centre), working as the
-user's own account over SSH. They only read: nothing is submitted, cancelled or
-changed. The TRUBA VPN must be connected; if a tool says the login node cannot
-be reached, ask the user to connect it.
+user's own account over SSH. They only read, unless the user enabled
+submit_job and cancel_job. The TRUBA VPN must be connected; if a tool says the
+login node cannot be reached, ask the user to connect it.
+
+Before writing or changing a job script, read TRUBA's rules with truba_guide
+(or the resource truba://agents.md): cores per node, GPUs and cores together,
+memory per core, time limits and where jobs must run differ from other
+clusters and from older TRUBA documentation.
 
 For questions about the user's own situation (quota, why a job waits, when a
 job would start, what a partition allows now) use the live tools and prefer
@@ -74,12 +83,26 @@ def _myquota_path() -> Path | None:
 
 
 _index: DocIndex | None = None
+_index_stamp: object = None
+_docs_status = ""
 
 
-def _docs() -> DocIndex:
-    global _index
-    if _index is None:
-        _index = DocIndex.build(_myquota_path(), os.environ.get("TRUBA_DOCS", ""))
+async def _docs() -> DocIndex:
+    """The documentation index; the copy of docs.truba.gov.tr is refreshed when
+    a week old (TRUBA_WEB_DOCS=0 leaves the site out)."""
+    global _index, _index_stamp, _docs_status
+    web_dir = None
+    if os.environ.get("TRUBA_WEB_DOCS", "1") != "0":
+        web_dir = webdocs.cache_dir()
+        if _index is None or not webdocs.is_fresh(web_dir):
+            _docs_status = await asyncio.to_thread(webdocs.ensure, web_dir)
+    else:
+        _docs_status = "docs.truba.gov.tr left out (TRUBA_WEB_DOCS=0)"
+    stamp = webdocs.fetched_at(web_dir) if web_dir else None
+    if _index is None or stamp != _index_stamp:
+        _index = await asyncio.to_thread(DocIndex.build, _myquota_path(),
+                                         os.environ.get("TRUBA_DOCS", ""), web_dir)
+        _index_stamp = stamp
     return _index
 
 
@@ -219,7 +242,7 @@ echo "slurm=$(sinfo -V 2>/dev/null)"
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def quota(account: str | None = None) -> str:
+async def quota(account: str = "") -> str:
     """The user's TRUBA quota report (the myquota tool).
 
     Core-hours used, booked by running jobs and left; how many cores the account
@@ -301,7 +324,7 @@ PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nod
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def why_pending(job_id: str | None = None) -> dict[str, Any]:
+async def why_pending(job_id: str = "") -> dict[str, Any]:
     """Explain why a job is waiting: its reason in plain words, its priority
     components (sprio) and Slurm's start estimate. Without job_id, covers all of
     the user's waiting jobs (up to 20).
@@ -357,7 +380,7 @@ ALL_JOB_STATES = ("PENDING,RUNNING,SUSPENDED,COMPLETED,CANCELLED,FAILED,TIMEOUT,
 
 @mcp.tool(annotations=READ_ONLY)
 async def job_history(days: int = 7, max_jobs: int = 50,
-                      state: str | None = None) -> dict[str, Any]:
+                      state: str = "") -> dict[str, Any]:
     """The user's recent jobs from accounting (sacct), newest first.
 
     state filters by Slurm state, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY, COMPLETED,
@@ -405,6 +428,51 @@ sacct -j "$1" -P -o JobID,State,AllocCPUS,Elapsed,TotalCPU,ReqMem,MaxRSS; fi"""
     if rc != 0 or not out.strip():
         raise _fail(err, f"No efficiency data for job {jid}")
     return out.strip()
+
+
+def _days(days: int) -> str:
+    if not 1 <= days <= 90:
+        raise ToolError("days must be between 1 and 90.")
+    return str(days)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def efficiency_summary(days: int = 30, max_jobs: int = 30) -> dict[str, Any]:
+    """Are the user's jobs sized well? For finished jobs of the last days: core
+    use (CPU efficiency), core-hours used and left idle, time used against the
+    time limit, peak memory, with advice per job; the jobs that left the most
+    core-hours idle come first. TRUBA watches efficiency. GPU use is not in
+    TRUBA's accounting, so GPU jobs are judged by their cores only.
+    """
+    script = ('sacct -u "$(id -un)" -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
+              "-s CD,F,TO,OOM,CA,NF,PR "
+              "-o JobID,JobName,Partition,State,AllocCPUS,ElapsedRaw,TotalCPU,TimelimitRaw,"
+              "AllocTRES,MaxRSS,NNodes,Start")
+    out, err, rc = await _run(script, _days(days))
+    if rc != 0:
+        raise _fail(err, "sacct failed")
+    result = analysis.efficiency(_rows(out, analysis.EFF_FIELDS))
+    result["days"] = days
+    result["jobs"] = result["jobs"][:max(1, min(max_jobs, 200))]
+    return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def wait_times(days: int = 30) -> dict[str, Any]:
+    """How long the user's own jobs really waited before starting, by partition
+    and by time limit (up to 1 hour, or longer), over the last days: count,
+    median, shortest and longest wait. Useful next to check_job_script's
+    estimate, which is often much longer for small, short jobs.
+    """
+    script = ('sacct -u "$(id -un)" -X -n -P --delimiter=$\'\\t\' -S "now-$1days" -E now '
+              f"-s {ALL_JOB_STATES} "
+              "-o JobID,Partition,State,AllocCPUS,NNodes,TimelimitRaw,Eligible,Start")
+    out, err, rc = await _run(script, _days(days))
+    if rc != 0:
+        raise _fail(err, "sacct failed")
+    result = analysis.waits(_rows(out, analysis.WAIT_FIELDS))
+    result["days"] = days
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -469,8 +537,8 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
 
 
 @mcp.tool(annotations=READ_ONLY, description=CHECK_JOB_SCRIPT_DOC)
-async def check_job_script(script: str | None = None, script_path: str | None = None,
-                           options: dict[str, str] | None = None) -> dict[str, Any]:
+async def check_job_script(script: str = "", script_path: str = "",
+                           options: dict[str, str] = {}) -> dict[str, Any]:  # noqa: B006 (not changed)
     if bool(script) == bool(script_path):
         raise ToolError("Give either script or script_path, not both.")
     opts = dict(options or {})
@@ -614,16 +682,16 @@ if [ -n "$entries" ]; then printf '%s\n' "$entries" | head -n "$2"; fi
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def read_file(path: str, tail_lines: int | None = None,
-                    head_lines: int | None = None, max_bytes: int = 65536) -> dict[str, Any]:
+async def read_file(path: str, tail_lines: int = 0, head_lines: int = 0,
+                    max_bytes: int = 65536) -> dict[str, Any]:
     """Read a text file in the user's home or /arf/scratch/USERNAME, such as a
     job's .out or .err file or a job script. tail_lines reads the end (best for
     logs); otherwise the start is read. Credential files are refused.
     """
-    if tail_lines is not None and head_lines is not None:
+    if tail_lines and head_lines:
         raise ToolError("Give tail_lines or head_lines, not both.")
     max_bytes = max(1, min(max_bytes, 512 * 1024))
-    if tail_lines is not None:
+    if tail_lines:
         mode, lines = "tail", max(1, min(tail_lines, 100000))
     else:
         mode, lines = "head", max(1, min(head_lines or 100000, 100000))
@@ -636,22 +704,59 @@ async def read_file(path: str, tail_lines: int | None = None,
 
 @mcp.tool(annotations=LOCAL_ONLY)
 async def search_docs(query: str, max_results: int = 5) -> dict[str, Any]:
-    """Search the TRUBA documentation kept on this computer: the official user
-    documentation, the cluster reference notes and the myquota tips (checked on
-    TRUBA). Much of the official documentation is in Turkish: searching with
-    Turkish words too finds more. Each result shows its file and when it was last
-    updated; for current numbers (limits, quotas, queue) prefer the live tools.
+    """Search the TRUBA documentation: the official user documentation
+    (docs.truba.gov.tr, read into a local copy that is refreshed weekly; the
+    first search may take half a minute), the myquota tips (checked on TRUBA)
+    and any local notes the user configured. Much of the official documentation
+    is in Turkish: searching with Turkish words too finds more. Each result
+    shows its page or file and its date. Parts of the official documentation
+    are out of date: for rules on job scripts prefer truba_guide, and for
+    current numbers (limits, quotas, queue) the live tools.
     """
-    idx = _docs()
+    idx = await _docs()
     hits = idx.search(query, max(1, min(max_results, 20)))
     return {
-        "query": query, "documents_indexed": len(idx.chunks),
+        "query": query, "documents_indexed": len(idx.chunks), "sources": _docs_status,
         "results": [{"score": s, "source": c.source, "section": c.heading,
                      "updated": c.updated, "text": c.text} for s, c in hits],
     }
 
 
+@mcp.resource("truba://agents.md", name="truba-agents-md", mime_type="text/markdown",
+              description="TRUBA's rules and practices for AI agents (an AGENTS.md)")
+def agents_md() -> str:
+    return context.markdown()
+
+
+@mcp.tool(annotations=LOCAL_ONLY)
+async def truba_guide(section: Literal["all", "how-to-work", "where", "partitions",
+                                       "job-scripts", "gpu", "memory", "interactive",
+                                       "after-submitting", "files", "policies",
+                                       "mcp-tools"] = "all") -> dict[str, Any]:
+    """TRUBA's rules for job scripts and good practice, written for agents:
+    partitions and the cores per node each accepts, GPUs and cores together,
+    memory per core, time limits, interactive jobs, storage, support. Read it
+    before writing or fixing a job script. Checked on TRUBA from a regular user
+    account; the same text as the resource truba://agents.md.
+    """
+    return {"section": section, "checked_on": rules.CHECKED,
+            "text": context.section(section)}
+
+
+USAGE = """usage: truba-mcp              run the MCP server on stdio
+       truba-mcp agents-md    print TRUBA's notes for AI agents (save as AGENTS.md)
+"""
+
+
 def main() -> None:
+    import sys
+    args = sys.argv[1:]
+    if args == ["agents-md"]:
+        sys.stdout.write(context.markdown())
+        return
+    if args:
+        sys.stderr.write(USAGE)
+        raise SystemExit(0 if args[0] in ("-h", "--help") else 2)
     mcp.run("stdio")
 
 

@@ -1,7 +1,8 @@
-"""Search the TRUBA documentation kept on this computer (BM25 over sections).
+"""Search the TRUBA documentation (BM25 over sections).
 
-Sources: the myquota tips (always; checked on TRUBA) and whatever TRUBA_DOCS
-names: files, folders (searched recursively) or glob patterns, separated by
+Sources: the myquota tips (always; checked on TRUBA), a copy of
+docs.truba.gov.tr kept in the user's cache folder (see webdocs), and whatever
+TRUBA_DOCS names: files, folders (searched recursively) or glob patterns, separated by
 the path separator (":" on macOS and Linux). Markdown, reStructuredText, Org
 and plain-text files are read and split at their headings.
 """
@@ -127,6 +128,21 @@ def doc_files(spec: str) -> list[Path]:
     return unique
 
 
+def web_chunks(folder: Path) -> list[Chunk]:
+    """The cached pages of docs.truba.gov.tr (see webdocs), by section; the
+    source is the page's address."""
+    from . import webdocs
+    when = webdocs.fetched_at(folder)
+    updated = f"read from the site on {when:%Y-%m-%d}" if when else ""
+    chunks: list[Chunk] = []
+    for path in sorted(folder.glob("*.md")):
+        url = webdocs.source_url(path) or str(path)
+        text = path.read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
+        for heading, body in split_sections(text, ".md"):
+            chunks.append(Chunk(url, heading or path.stem, body, updated))
+    return chunks
+
+
 class DocIndex:
     def __init__(self, chunks: list[Chunk]) -> None:
         self.chunks = chunks
@@ -141,8 +157,11 @@ class DocIndex:
         self.vocab = sorted(self.df)
 
     @classmethod
-    def build(cls, myquota: Path | None, spec: str) -> "DocIndex":
+    def build(cls, myquota: Path | None, spec: str,
+              web_dir: Path | None = None) -> "DocIndex":
         chunks = tips_chunks(myquota) if myquota else []
+        if web_dir is not None and web_dir.is_dir():
+            chunks += web_chunks(web_dir)
         for path in doc_files(spec):
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")

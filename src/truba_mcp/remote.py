@@ -110,7 +110,9 @@ class Remote:
     def __init__(self, host: str | None = None, multiplex: bool | None = None) -> None:
         self.host = host or os.environ.get("TRUBA_HOST") or DEFAULT_HOST
         if multiplex is None:
-            multiplex = os.environ.get("TRUBA_MCP_NO_MUX", "") not in ("1", "true", "yes")
+            # Windows' OpenSSH cannot share a connection (no ControlMaster).
+            multiplex = (os.name != "nt" and
+                         os.environ.get("TRUBA_MCP_NO_MUX", "") not in ("1", "true", "yes"))
         self.multiplex = multiplex
         self._user: str | None = None
         # How the script is started on the far side; tests replace both.

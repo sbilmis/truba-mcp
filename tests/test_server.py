@@ -7,6 +7,7 @@ needs GNU find, stat and realpath, so it is tested on the cluster.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import stat
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 from mcp import Client
 
-from truba_mcp import server
+from truba_mcp import context, rules, server
 from truba_mcp.remote import Remote, RemoteError, wrap
 
 BASH = shutil.which("bash", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin") or "/bin/bash"
@@ -40,6 +41,17 @@ echo '    777 hamsi     tester    1200   100     100     1000'
 """,
     "sacct": r"""#!/bin/sh
 echo "$*" > "$STUB_LOG.sacct"
+case "$*" in
+  *TotalCPU*)
+    printf '901\trun\thamsi\tCOMPLETED\t56\t7200\t1-12:00:00\t2880\tbilling=56,cpu=56,mem=190400M,node=1\t\t1\t2026-12-20T10:00:00\n'
+    printf '901.batch\tbatch\t\tCOMPLETED\t56\t7200\t1-12:00:00\t\tcpu=56,mem=190400M,node=1\t2.5G\t1\t2026-12-20T10:00:00\n'
+    exit 0 ;;
+  *Eligible*)
+    printf '902\thamsi\tCOMPLETED\t56\t1\t30\t2026-12-20T10:00:00\t2026-12-20T10:03:00\n'
+    printf '903\thamsi\tCOMPLETED\t56\t1\t30\t2026-12-20T11:00:00\t2026-12-20T11:01:00\n'
+    printf '904\tdebug\tCANCELLED by 1\t1\t1\t3\tUnknown\tNone\n'
+    exit 0 ;;
+esac
 printf '801\tCOMPLETED\thamsi\tacct1\t56\t56\t2026-12-19T10:00:00\t2026-12-19T10:01:00\t2026-12-19T11:00:00\t00:59:00\t01:00:00\t0:0\thamsi3\tolder\n'
 printf '802\tFAILED\torfoz\tacct1\t112\t112\t2026-12-20T10:00:00\t2026-12-20T10:01:00\t2026-12-20T10:02:00\t00:01:00\t01:00:00\t1:0\torfoz4\tnewer | with pipe\n'
 """,
@@ -114,13 +126,54 @@ def test_tools_are_listed_read_only():
         async with Client(server.mcp) as c:
             return (await c.list_tools()).tools
     tools = {t.name: t for t in asyncio.run(go())}
-    assert set(tools) == {"check_connection", "quota", "my_jobs", "job_details",
-                          "why_pending", "job_history", "job_efficiency", "partitions",
-                          "check_job_script", "find_module", "list_files", "read_file",
-                          "search_docs"}
+    assert set(tools) == READ_TOOLS
     for t in tools.values():
         assert t.description, t.name
         assert t.annotations.read_only_hint is True, t.name
+
+
+READ_TOOLS = {"check_connection", "quota", "my_jobs", "job_details", "why_pending",
+              "job_history", "job_efficiency", "efficiency_summary", "wait_times",
+              "partitions", "check_job_script", "find_module", "list_files", "read_file",
+              "search_docs", "truba_guide"}
+
+
+def test_schemas_suit_every_client():
+    """Gemini-based clients (Gemini CLI, Antigravity) take a subset of JSON
+    Schema: no anyOf/oneOf/$ref, so no Optional parameters."""
+    async def go():
+        async with Client(server.mcp) as c:
+            return (await c.list_tools()).tools
+    for t in asyncio.run(go()):
+        text = json.dumps(t.input_schema)
+        for word in ("anyOf", "oneOf", "allOf", "$ref", '"null"'):
+            assert word not in text, (t.name, word)
+
+
+def test_efficiency_summary_and_wait_times(local):
+    r = call("efficiency_summary", {"days": 7})
+    job = r.structured_content["jobs"][0]
+    assert job["job_id"] == "901" and job["cpu_efficiency"] == 0.321
+    assert job["peak_memory_one_task_mb"] == 2560 and job["interactive"] is False
+    assert any("busy 32%" in a for a in job["advice"])
+    assert any("used 4% of its time limit" in a for a in job["advice"])
+    w = call("wait_times", {"days": 7}).structured_content["waits"]
+    assert w == [{"partition": "hamsi", "jobs": "time limit up to 1 hour", "count": 2,
+                  "median_wait": "2 min", "longest_wait": "3 min",
+                  "shortest_wait": "60 s"}]
+    assert call("wait_times", {"days": 0}).is_error
+
+
+def test_guide_and_agents_md_resource():
+    r = call("truba_guide", {"section": "gpu"})
+    assert "--gres=gpu" in r.structured_content["text"]
+    assert r.structured_content["checked_on"] == rules.CHECKED
+
+    async def go():
+        async with Client(server.mcp) as c:
+            return await c.read_resource("truba://agents.md")
+    text = asyncio.run(go()).contents[0].text
+    assert text == context.markdown() and "unofficial" in text.lower()
 
 
 def test_my_jobs(local):
