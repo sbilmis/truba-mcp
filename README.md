@@ -118,6 +118,14 @@ agy mcp add --env TRUBA_HOST=USERNAME@172.16.6.11 truba \
 Options go before the name `truba`. The setting is saved in
 `~/.gemini/config/mcp_config.json`.
 
+In a chat, agy asks before it uses a truba tool for the first time. Without a
+chat (`agy -p`), it cannot ask and refuses the tools, so allow them for that
+run:
+
+```bash
+agy -p "Am I connected to TRUBA?" --settings '{"permissions":{"allow":["mcp(truba/*)"]}}'
+```
+
 **Gemini CLI**
 
 ```bash
