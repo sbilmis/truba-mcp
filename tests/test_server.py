@@ -276,6 +276,72 @@ def test_check_job_script_rejected_shows_truba_reason(local):
     assert any("hamsi accepts only 56" in p for p in sc["problems"])
 
 
+def _stub(tmp_path, name, body):
+    f = tmp_path / "bin" / name
+    f.write_text(body)
+    f.chmod(f.stat().st_mode | stat.S_IEXEC)
+
+
+def _accounts(tmp_path, assoc, running="56\n"):
+    """sacctmgr with these associations (account|user|parent|grptres), and
+    squeue giving the cores of the user's running jobs."""
+    _stub(tmp_path, "id", "#!/bin/sh\necho tester\n")
+    _stub(tmp_path, "sacctmgr", "#!/bin/sh\ncase \"$*\" in\n"
+          f"  *'show assoc'*) printf '{assoc}' ;;\n  *) echo acct1 ;;\nesac\n")
+    _stub(tmp_path, "squeue", "#!/bin/sh\ncase \"$*\" in\n"
+          f"  *'-t R -o %C'*) printf '{running}' ;;\nesac\n")
+
+
+ORFOZ_112 = "#!/bin/bash\n#SBATCH -p orfoz\n#SBATCH -N 1\n#SBATCH --ntasks-per-node=112\nsrun x\n"
+
+
+def test_check_job_script_refuses_a_job_larger_than_the_account_may_run_at_once(local, tmp_path):
+    # acct1's own entry allows 224 cores at once, the account above it only
+    # 100: the smaller applies. The stub's sbatch gives the job 112 cores.
+    _accounts(tmp_path, r"acct1|tester|grp|cpu=224\nacct1||grp|\n"
+                        r"grp||root|cpu=100,mem=1T\nroot|||\nother|someone|grp|cpu=9\n")
+    sc = call("check_job_script", {"script": ORFOZ_112}).structured_content
+    assert sc["accepted"] is True               # sbatch --test-only takes it ...
+    assert sc["core_limit"] == {"checked": True, "account": "acct1",
+                                "cores_at_the_same_time": 100, "in_use_by_running_jobs": 56}
+    assert any("112 cores" in p and "at most 100" in p and "never starts" in p
+               for p in sc["problems"])         # ... but it would never start
+
+
+def test_check_job_script_uses_the_scripts_own_account(local, tmp_path):
+    _accounts(tmp_path, r"acct1|tester|root|\nacct2|tester|root|cpu=50\nroot|||\n")
+    script = ORFOZ_112.replace("#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -A acct2")
+    sc = call("check_job_script", {"script": script}).structured_content
+    assert sc["core_limit"]["account"] == "acct2"
+    assert sc["core_limit"]["cores_at_the_same_time"] == 50
+    assert any("at most 50" in p for p in sc["problems"])
+
+
+def test_check_job_script_notes_a_job_that_waits_for_the_users_own_jobs(local, tmp_path):
+    _accounts(tmp_path, r"acct1|tester|root|cpu=224\nacct1||root|\nroot|||\n",
+              running=r"56\n112\n")
+    sc = call("check_job_script", {"script": ORFOZ_112}).structured_content
+    assert sc["problems"] == []
+    assert sc["core_limit"]["in_use_by_running_jobs"] == 168
+    assert any("use 168 of the 224 cores" in n and "until 56 of them are free" in n
+               for n in sc["notes"])
+
+
+def test_check_job_script_without_a_core_limit(local, tmp_path):
+    _accounts(tmp_path, r"acct1|tester|root|\nacct1||root|\nroot|||\n")
+    sc = call("check_job_script", {"script": ORFOZ_112}).structured_content
+    assert sc["problems"] == []
+    assert sc["core_limit"]["cores_at_the_same_time"] == "no limit"
+
+
+def test_check_job_script_says_when_it_could_not_read_the_core_limit(local):
+    # The default sacctmgr stub lists no association for the user.
+    sc = call("check_job_script", {"script": ORFOZ_112}).structured_content
+    assert sc["core_limit"]["checked"] is False
+    assert "quota" in sc["core_limit"]["note"]
+    assert not any("cores at the same time" in p for p in sc["problems"])
+
+
 def test_check_job_script_refuses_unlisted_options(local):
     r = call("check_job_script", {"script": "#!/bin/bash\n", "options": {"wrap": "rm -rf ~"}})
     assert r.is_error and "not allowed" in r.content[0].text

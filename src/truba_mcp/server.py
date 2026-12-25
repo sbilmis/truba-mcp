@@ -64,8 +64,9 @@ job would start, what a partition allows now) use the live tools and prefer
 their answers over documentation, which can be out of date. Use search_docs for
 how-to questions and policies, and say when an answer comes only from the docs.
 check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
-without submitting; it does not check the account's limit on cores at the same
-time, so compare large requests with quota.
+without submitting, and compares the job with how many cores its account may
+use at the same time, which sbatch --test-only does not check (core_limit in
+its result).
 
 Reserved cores and GPUs are charged whether the program uses them or not.
 Show the user check_job_script's resource_use hints before a job is
@@ -789,6 +790,29 @@ TEST_RE = re.compile(r"Job (\d+) to start at (\S+) using (\d+) processors on nod
 MAYBE_TRANSIENT = "Requested node configuration is not available"
 TEST_ONLY_RETRY_DELAY = 3.0
 
+# How many cores the job's account ($ac, else the user's default account) may
+# use at the same time: the smallest cpu= in GrpTRES on the user's own entry
+# and on every account above it, as myquota reads it; and how many of them the
+# user's running jobs use now. sbatch --test-only does not check this limit.
+CORE_LIMIT = r"""echo "@@CORELIMIT"
+u=$(id -un)
+[ -n "$ac" ] || ac=$(sacctmgr -nP show user "$u" format=defaultaccount 2>/dev/null | head -n 1)
+echo "account=$ac"
+sacctmgr -nP show assoc format=account,user,parentname,grptres 2>/dev/null |
+awk -F'|' -v a="$ac" -v u="$u" '
+function cpu(s,  x) { if (!match(s, /(^|,)cpu=[0-9]+/)) return ""
+                      x = substr(s, RSTART, RLENGTH); gsub(/[^0-9]/, "", x); return x }
+function lower(l, v) { return v == "" ? l : (l == "" || v + 0 < l + 0) ? v : l }
+$1 == a && $2 == u { mine = 1; lim = lower(lim, cpu($4)) }
+$2 == "" { parent[$1] = $3; tres[$1] = $4 }
+END { if (!mine) { print "found=no"; exit }
+      x = a; n = 0
+      while (x != "" && (x in tres) && n++ < 50) { lim = lower(lim, cpu(tres[x])); x = parent[x] }
+      print "found=yes"; print "limit=" lim }'
+squeue -h -u "$u" -A "$ac" -t R -o %C 2>/dev/null |
+awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print "in_use=" s + 0 }'
+"""
+
 
 CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and estimate when it would
     start and end, WITHOUT submitting it (sbatch --test-only).
@@ -801,6 +825,12 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
     without a partition, on cluster ("auto": ARF). The result's
     qos_used says which QOS the estimate assumed ("account default" unless a
     qos option or the server's TRUBA_DEFAULT_QOS setting chose one).
+
+    sbatch --test-only does not check how many cores the job's account may use
+    at the same time; this tool does. A job larger than that limit is listed
+    under problems: Slurm accepts it, but it never starts. core_limit gives the
+    limit and how many of those cores the user's running jobs use now; a job
+    that fits but must wait for them gets a note.
     Allowed option names: """ + ", ".join(sorted(rules.ALLOWED_OPTIONS)) + "."
 
 
@@ -840,6 +870,35 @@ async def _script_text(script: str, script_path: str) -> tuple[str, str]:
     return script, path
 
 
+def _core_limit(core: dict[str, str], cpus: int,
+                cluster: str) -> tuple[dict[str, Any], str, str]:
+    """The account's limit on cores at the same time, read by CORE_LIMIT,
+    against the cores Slurm would give the job (0 if it refused the job):
+    core_limit for the result, a problem and a note (each "" if none)."""
+    account, name = core.get("account", ""), CLUSTER_NAMES[cluster]
+    if core.get("found") != "yes":
+        return ({"checked": False, "note": "Could not read how many cores the account may "
+                 "use at the same time; compare large jobs with quota."}, "", "")
+    limit = int(core["limit"]) if core.get("limit", "").isdigit() else None
+    in_use = int(core["in_use"]) if core.get("in_use", "").isdigit() else 0
+    info: dict[str, Any] = {"checked": True, "account": account,
+                            "cores_at_the_same_time": limit if limit else "no limit",
+                            "in_use_by_running_jobs": in_use}
+    if not limit or not cpus:
+        return info, "", ""
+    if cpus > limit:
+        return info, (f"The job asks for {cpus} cores, but account {account} may use at most "
+                      f"{limit} cores at the same time on {name}. Slurm accepts it, but it "
+                      f"never starts (it waits with reason AssocGrpCpuLimit). Ask for at most "
+                      f"{limit} cores."), ""
+    if cpus + in_use > limit:
+        return info, "", (f"Your running jobs on {name} use {in_use} of the {limit} cores "
+                          f"account {account} may use at the same time, so this job "
+                          f"({cpus} cores) also waits until {cpus + in_use - limit} of them "
+                          f"are free.")
+    return info, "", ""
+
+
 async def _check(script: str, opts: dict[str, str], workdir: str,
                  cluster: str = "auto") -> dict[str, Any]:
     """check_job_script's work: TRUBA's rules, then sbatch --test-only run in
@@ -859,7 +918,10 @@ async def _check(script: str, opts: dict[str, str], workdir: str,
     # submit it; otherwise give Slurm a working directory under /arf/scratch,
     # where TRUBA requires jobs to run.
     chdir = "" if "chdir" in lint["directives"] else '--chdir="$wd"'
-    remote_script = f"""wd=$1; pd=$2; shift 2
+    account = opts.get("account") or lint["directives"].get("account", "")
+    if account and not ACCOUNT.match(account):
+        account = ""
+    remote_script = f"""wd=$1; pd=$2; ac=$3; shift 3
 [ -n "$wd" ] && [ -d "$wd" ] || wd=/arf/scratch/$(id -un)
 date '+%Y-%m-%dT%H:%M:%S'
 echo "@@SBATCH"
@@ -873,15 +935,21 @@ echo "@@PROGRAMS"
 if [ $# -gt 0 ] && cd "${{pd:-$HOME}}" 2>/dev/null; then
   cat -- "$@" 2>/dev/null | head -c 2000000 | grep -aohiE -e '{rules.GPU_SIGNS_ERE}' | tr 'A-Z' 'a-z' | sort -u | head -20
 fi
-"""
+{CORE_LIMIT}"""
     # Option values passed the OPTION_VALUE check above: no quotes or spaces.
     async def test_only() -> tuple[str, str, str]:
-        out, err, _ = await _run(remote_script, workdir, programs_dir, *files, cluster=on)
+        out, err, _ = await _run(remote_script, workdir, programs_dir, account, *files,
+                                 cluster=on)
         sec = _sections(out)
         found.extend(w for w in sec.get("PROGRAMS", "").split() if w not in found)
+        for line in sec.get("CORELIMIT", "").splitlines():
+            key, eq, value = line.partition("=")
+            if eq:
+                core[key.strip()] = value.strip()
         return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
 
     found: list[str] = []
+    core: dict[str, str] = {}
     sbatch_out, now_s, err = await test_only()
     if found:
         lint = rules.check_script(script, opts, on, program_text=" ".join(found))
@@ -903,19 +971,23 @@ fi
     if cluster not in ("auto", on):
         notes.append(f"Checked on {CLUSTER_NAMES[on]}, where its partition is, not on "
                      f"{CLUSTER_NAMES[cluster]}.")
+    problems = list(lint["problems"])
+    core_limit, core_problem, core_note = _core_limit(core, int(m.group(3)) if m else 0, on)
+    if core_problem:
+        problems.append(core_problem)
+    if core_note:
+        notes.append(core_note)
     result: dict[str, Any] = {
         "cluster": on,
         "accepted": bool(m),
         "qos_used": opts.get("qos") or lint["directives"].get("qos") or "account default",
         "sbatch_test_only_output": sbatch_out or err.strip(),
-        "problems": lint["problems"], "warnings": lint["warnings"],
+        "problems": problems, "warnings": lint["warnings"],
         "resource_use": lint["resource_use"], "notes": notes,
         "request": {"options": lint["directives"], "cpus_per_node": lint["cpus_per_node"],
                     "cpus_per_node_after_memory": lint["cpus_per_node_after_memory"],
                     "gpus_per_node": lint["gpus_per_node"]},
-        "caveat": ("sbatch --test-only does not check how many cores the account may use at "
-                   "once: a job larger than that is accepted here but never starts (see "
-                   "quota)."),
+        "core_limit": core_limit,
     }
     if m:
         start = m.group(2)
