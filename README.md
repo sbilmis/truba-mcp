@@ -26,7 +26,6 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 > supported by TRUBA or TÜBİTAK ULAKBİM. It works only with a user's own
 > account, from the user's own computer, and needs no administrator rights or
 > anything installed on the cluster. Provided as is, without any warranty.
-> For official help, write to trubadestek@tubitak.gov.tr.
 
 ## What it does and does not do
 
