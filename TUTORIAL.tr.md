@@ -269,11 +269,20 @@ Nedeni sade bir dille alırsınız, örneğin:
   örneğin aynı anda kullanabileceği çekirdek sayısına. Hangisi olduğunu görmek
   için kotanızı sorun.
 
-**Ne oldu?** (`read_file`, `job_history`, `job_efficiency`)
+**Ne oldu?** (`why_failed`, `read_file`, `job_history`, `job_efficiency`)
 
-> İşimin çıktısının son 50 satırını göster.
+> 1234567 numaralı iş neden başarısız oldu?
+
+Asistan işin durumunu ve çıktı dosyalarının son satırlarını okur, nedeni
+söyler ve TRUBA'ya göre nasıl düzeltileceğini anlatır. Birkaç örnek:
+- bellek yetmemesi: bellek çekirdekle birlikte gelir, daha çok çekirdek isteyin;
+- süre sınırı;
+- olmayan bir modül adı;
+- işin kullandığı ortamda kurulu olmayan bir Python paketi.
 
 > Bu hafta hangi işlerim başarısız oldu, neden?
+
+> İşimin çıktısının son 50 satırını göster.
 
 > 1234567 numaralı iş çekirdeklerini ne kadar verimli kullandı?
 

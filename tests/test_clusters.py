@@ -169,6 +169,7 @@ def test_quota_has_a_part_per_cluster(both, monkeypatch):
 def test_submit_and_cancel_on_arf_acc(both):
     (both / "config.toml").write_text('[submit]\npartitions = ["kolyoz-cuda"]\n'
                                       'max_cores = 16\nmax_gpus = 1\nmax_time = "01:00:00"\n')
+    server.read_limits()  # as a new session would
     r = call("submit_job", {"script": KOLYOZ}).structured_content
     # A GPU job whose commands show no GPU use waits for the user's yes.
     assert not r["submitted"] and "resource_use" in r["reason"]
@@ -190,6 +191,7 @@ def test_submit_and_cancel_on_arf_acc(both):
 
 def test_cancel_own_job_needs_the_cluster(both):
     (both / "config.toml").write_text('[submit]\ncancel = "own"\n')
+    server.read_limits()
     r = call("cancel_job", {"job_id": "1724500"})
     assert r.is_error and "say which cluster" in r.content[0].text
     assert not (both / "acc.log.scancel").exists()

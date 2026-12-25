@@ -275,7 +275,7 @@ def test_rules_agree_with_truba(name, script):
     should_pass = (name, script) in VALID
     verdict = f"TRUBA said: {r['sbatch_test_only_output']!r}; local problems: {r['problems']}"
     assert r["accepted"] is should_pass, verdict
-    assert (r["problems"] == []) is should_pass, verdict
+    assert (rule_problems(r) == []) is should_pass, verdict
     if should_pass:
         start = datetime.fromisoformat(r["estimate"]["start"])
         assert start > datetime.now() - timedelta(days=1)
@@ -650,6 +650,62 @@ def test_a_job_runs_on_every_partition(run_jobs, test_dir, partition):
     assert out.rstrip().endswith("done"), out
 
 
+# Jobs that fail on purpose (debug, 1 core, 2 minutes at most): why_failed must
+# name each cause from the real state and output. The python job writes its
+# output under logs/ with %x-%j names, found from its #SBATCH lines; the module
+# job starts with #!/bin/bash -l, which gives the job a module command.
+FAILING = {
+    "module": ("module_not_found", "#!/bin/bash -l", [],
+               "module load no-such-program/9.9\nno-such-program --version\n"),
+    "python": ("python_error", "#!/bin/bash", ["-o logs/%x-%j.out", "-e logs/%x-%j.err"],
+               "python3 -c \"rows = ['1', 'x']; print(sum(int(r) for r in rows))\"\n"),
+    "memory": ("out_of_memory", "#!/bin/bash", [],
+               "python3 -c \"x = bytearray(6 * 1024**3)\"\n"),
+    "timeout": ("time_limit", "#!/bin/bash", ["-t 00:01:00"], "echo working; sleep 150\n"),
+}
+
+
+@pytest.fixture(scope="module")
+def failed_jobs(test_dir):
+    files = ""
+    for name, (_, shebang, extra, body) in FAILING.items():
+        lines = [shebang, "#SBATCH -p debug", "#SBATCH -n 1", "#SBATCH --qos=normal",
+                 f"#SBATCH -J mcp-test-fail-{name}", "#SBATCH -t 00:02:00",
+                 *(f"#SBATCH {x}" for x in extra)]
+        files += f"cat > fail-{name}.sh <<'JOB'\n" + "\n".join(lines) + "\n" + body + "JOB\n"
+    sh(f'cd "{test_dir}" && mkdir -p logs && {{\n{files}}}')
+    ids: dict[str, str] = {}
+    try:
+        ids = submit([f"echo {n}=$(sbatch --parsable fail-{n}.sh 2>&1)" for n in FAILING])
+        deadline = time.time() + RUN_WAIT_S + 240
+        while time.time() < deadline:
+            if not sh("squeue -h -j " + ",".join(ids.values()) + " -o %i").strip():
+                break
+            time.sleep(20)
+        yield ids
+    finally:
+        if ids:
+            sh("scancel " + " ".join(ids.values()) + " 2>/dev/null; true")
+
+
+@needs_runs
+@pytest.mark.parametrize("name", FAILING)
+def test_why_failed_names_the_cause(failed_jobs, test_dir, name):
+    jid = failed_jobs[name]
+    r = ok("why_failed", {"job_id": jid})
+    if r["cause"] == "not_finished":
+        pytest.skip(f"job {jid} has not finished: {r['job']['state']}")
+    assert r["cause"] == FAILING[name][0], r
+    assert r["log_files"]["read"] and r["evidence"], r
+    assert r["content_note"]
+    if name == "python":
+        assert r["log_files"]["error"] == f"{test_dir}/logs/mcp-test-fail-python-{jid}.err"
+        assert r["explanation"].endswith("ValueError: invalid literal for int() with base "
+                                         "10: 'x'.")
+    if name == "module":
+        assert "no-such-program/9.9" in r["explanation"]
+
+
 @needs_jobs
 def test_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch):
     """The opt-in tools on TRUBA: one held debug job (it never runs), submitted
@@ -721,6 +777,17 @@ def test_acc_partition_figures_match_the_rules():
     assert set(features) == set(rules.GPU_TYPES["kolyoz-cuda"])
 
 
+def rule_problems(r: dict) -> list[str]:
+    """check_job_script's problems from TRUBA's submit rules. The account's own
+    limit on cores at the same time is left out: sbatch --test-only does not
+    check it (a larger job is accepted and never starts), and it depends on the
+    account (32 cores on ARF-ACC for the one these tests ran as)."""
+    limit = r.get("core_limit", {}).get("cores_at_the_same_time")
+    if not isinstance(limit, int):
+        return r["problems"]
+    return [p for p in r["problems"] if f"at most {limit} cores at the same time" not in p]
+
+
 @needs_acc
 @pytest.mark.parametrize("directives, accepted", ACC_CASES,
                          ids=[" ".join(d[1:]) for d, _ in ACC_CASES])
@@ -729,7 +796,7 @@ def test_kolyoz_rules_agree_with_truba(directives, accepted):
     verdict = f"TRUBA said: {r['sbatch_test_only_output']!r}; local problems: {r['problems']}"
     assert r["cluster"] == "arf-acc"
     assert r["accepted"] is accepted, verdict
-    assert (r["problems"] == []) is accepted, verdict
+    assert (rule_problems(r) == []) is accepted, verdict
 
 
 @needs_acc

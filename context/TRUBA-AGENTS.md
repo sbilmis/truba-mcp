@@ -192,6 +192,16 @@ in the docs, was not open to the account used for checking.
   jobs; `squeue -j JOBID -o %l` shows the new limit (checked).
 - TRUBA watches efficiency. If `seff` shows CPU efficiency far below 100%,
   ask for fewer cores, or run many serial tasks as a job array or with GREASY.
+- When a job failed, read its state and exit code (`sacct -j JOBID`) and the
+  end of its output and error files. OUT_OF_MEMORY means more memory than its
+  cores bring: ask for more cores. TIMEOUT means the time limit. TRUBA does
+  not keep job scripts, and Slurm forgets the output file names a few minutes
+  after the end (checked).
+- A job submitted from a shell without modules (for example `ssh HOST sbatch
+  job.sh`, or with --export=NONE) has no `module` command: "module: command
+  not found". Start the script with `#!/bin/bash -l` (checked). TRUBA's
+  modules are Environment Modules: a wrong name gives "Unable to locate a
+  modulefile".
 - Support: trubadestek@tubitak.gov.tr, by e-mail, with the user name, project,
   job ID, software and version, loaded modules, the full path of the working
   folder, the job script's name, the node list, the error messages and the
@@ -281,6 +291,7 @@ which cluster each job or partition is on.
 | What is in the queue, why does a job wait? | my_jobs, why_pending, job_details |
 | Will this script be accepted, and when would it start? | check_job_script |
 | What happened to finished jobs? | job_history, job_efficiency, read_file |
+| Why did a job fail, and how to fix it? | why_failed |
 | Is this job using the cores and GPUs it reserved (now, or when it ended)? | job_usage |
 | Are my jobs sized well? | efficiency_summary |
 | How long do my jobs really wait? | wait_times |

@@ -255,11 +255,20 @@ You get the reason in plain words, for example:
   limits, such as the cores it may use at once. Ask about your quota to see
   which one.
 
-**What happened?** (`read_file`, `job_history`, `job_efficiency`)
+**What happened?** (`why_failed`, `read_file`, `job_history`, `job_efficiency`)
 
-> Show me the last 50 lines of my job's output.
+> Why did job 1234567 fail?
+
+The assistant reads the job's state and the end of its output files, names the
+cause and gives TRUBA's fix. Some examples:
+- out of memory: memory comes with cores, so ask for more cores;
+- the time limit;
+- a module name that does not exist;
+- a Python package missing from the environment the job used.
 
 > Which of my jobs failed this week, and why?
+
+> Show me the last 50 lines of my job's output.
 
 > How efficiently did job 1234567 use its cores?
 

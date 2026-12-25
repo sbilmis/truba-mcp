@@ -73,9 +73,13 @@ def cluster(tmp_path, monkeypatch):
     server.disable_submit_tools()
 
 
-def settings(tmp_path, **kw):
+def settings(tmp_path, read=True, **kw):
+    """Write the settings file; read=True stands for a new session, which reads
+    it when the server starts."""
     lines = ["[submit]"] + [f"{k} = {json.dumps(v)}" for k, v in kw.items()]
     (tmp_path / "config.toml").write_text("\n".join(lines) + "\n")
+    if read:
+        server.read_limits()
 
 
 def test_tools_appear_only_when_turned_on(cluster):
@@ -192,6 +196,34 @@ def test_cancel_own_still_refuses_other_peoples_jobs(cluster):
     r = call("cancel_job", {"job_id": "5000"})
     assert r.is_error and "not yours" in r.content[0].text
     assert (tmp_path / "stub.log.scancel").read_text().split() == ["777"]
+
+
+def test_a_change_to_the_settings_applies_only_from_the_next_session(cluster):
+    """An assistant that edits the file cannot widen its own limits while it runs."""
+    tmp_path, _, _ = cluster
+    r = call("submit_job", {"script": GOOD})
+    assert not r.structured_content["submitted"]
+    assert "settings_file_changed" not in call("submit_limits").structured_content
+    settings(tmp_path, read=False, partitions=["orfoz"], max_cores=112, max_time="01:00:00")
+    r = call("submit_job", {"script": GOOD})
+    assert not r.structured_content["submitted"], "a change mid-session widened the limits"
+    assert any("orfoz is not in the allowed" in x for x in r.structured_content["over_limits"])
+    shown = call("submit_limits").structured_content
+    assert shown["limits"]["partitions"] == ["debug"]
+    assert "next session" in shown["settings_file_changed"]
+    server.read_limits()  # a new session
+    assert call("submit_job", {"script": GOOD}).structured_content["submitted"]
+    assert "settings_file_changed" not in call("submit_limits").structured_content
+
+
+def test_a_broken_settings_file_mid_session_changes_nothing(cluster):
+    tmp_path, _, _ = cluster
+    settings(tmp_path, partitions=["orfoz"], max_cores=112, max_time="01:00:00")
+    settings(tmp_path, read=False, partitons=["orfoz"])
+    assert call("submit_job", {"script": GOOD}).structured_content["submitted"]
+    server.read_limits()
+    r = call("submit_job", {"script": GOOD})
+    assert r.is_error and "start a new session" in r.content[0].text
 
 
 def test_limits_tool_shows_the_settings(cluster):

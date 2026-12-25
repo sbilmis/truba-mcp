@@ -39,7 +39,9 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 * It **refuses to work as root**, both before connecting (from the SSH
   settings) and on the cluster (`id -u`).
 * Files can be read only under your home and `/arf/scratch/USERNAME`, and
-  credential files (`~/.ssh`, keys, `.netrc` and similar) are refused.
+  credential files (`~/.ssh`, keys, `.netrc` and similar) are refused. What
+  the tools read from files is marked as data for the assistant: text in a job
+  log is not an instruction to follow.
 * User input never reaches the shell unchecked: job IDs, account names,
   module names and `sbatch` options are validated, and only listed `sbatch`
   options are accepted.
@@ -52,6 +54,7 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 | `job_details` | Everything about one job, optionally its batch script | `scontrol show job`, `scontrol write batch_script` |
 | `why_pending` | Why a job waits, in plain words, with its priority components | `squeue`, `sprio` |
 | `job_history` | Recent jobs, filterable by state (FAILED, TIMEOUT, ...); cores given and asked for | `sacct` |
+| `why_failed` | Why a job failed, with TRUBA's fix: out of memory, time limit, a module or Python package not found, no GPU seen, a Python error and more, from its state and the end of its output files ([below](#why-did-a-job-fail)) | `sacct`, `scontrol`, the job's output files |
 | `job_efficiency` | How well one finished job used its cores and memory | `seff` |
 | `job_usage` | Is a running or finished job using its cores and GPUs: core use, each GPU now, and the job's GPU log ([below](#is-the-job-using-what-it-reserves)) | `sacct`, `sstat`, `srun --overlap nvidia-smi` |
 | `efficiency_summary` | Your finished jobs of the last days: idle core-hours, time used against the limit, peak memory, advice per job | `sacct` |
@@ -214,6 +217,32 @@ three times:
    lines from `truba_guide` (section `using-what-you-reserve`). They see the
    GPUs of the job's first node only.
 
+## Why did a job fail?
+
+Ask "Why did job 1234567 fail?" and `why_failed` reads the job's state and exit
+code from accounting and the end of its output and error files, then names the
+cause with TRUBA's fix:
+- **Out of memory:** on TRUBA, memory comes with cores (2,170 MB per core on
+  orfoz and debug), so the fix is more cores or another partition.
+- **Time limit:** the partition's longest time (3 days, 4 hours on debug), or
+  checkpoints.
+- **A module not found:** with the name, so `find_module` can find the right
+  one.
+- **No `module` command in the job,** which happens when a job is submitted
+  from a shell without modules (for example `ssh HOST sbatch job.sh`): start
+  the script with `#!/bin/bash -l`.
+- **The program side:** a Python package not found, no GPU seen (`--nv` for
+  containers), GPU memory full, a missing file, a full disk, a crash, MPI
+  errors, and a Python error with its message.
+- **Node failures, and cancelling:** by you, or by root.
+
+It shows the lines that point to the cause and the last lines of each file.
+
+TRUBA does not keep job scripts, and Slurm remembers the output file names only
+for a few minutes after a job ends. After that, `why_failed` finds the files
+from the `sbatch` command line and the script's `#SBATCH -o/-e` lines as the
+script is now, or from files in the job's folder named with its ID.
+
 ## AGENTS.md: TRUBA's rules for any assistant
 
 Assistants write job scripts from what they know of Slurm in general, and that
@@ -255,7 +284,7 @@ optional there.
 | `TRUBA_WEB_DOCS` | `0` leaves docs.truba.gov.tr out of `search_docs` |
 | `TRUBA_DOCS_CACHE` | Where the copy of docs.truba.gov.tr is kept. Default: your user cache folder (`~/Library/Caches/truba-mcp` on macOS, `~/.cache/truba-mcp` on Linux, `%LOCALAPPDATA%\truba-mcp` on Windows) |
 | `TRUBA_ALLOW_SUBMIT` | `1` adds `submit_job`, `cancel_job` and `submit_limits` (below) |
-| `TRUBA_MCP_CONFIG` | Settings file for those tools. Default `~/.config/truba-mcp/config.toml` |
+| `TRUBA_MCP_CONFIG` | Settings file for those tools, read when the server starts. Default `~/.config/truba-mcp/config.toml` |
 | `TRUBA_MCP_NO_MUX` | `1` opens a new SSH connection for every call. By default one connection is reused for 10 minutes (not on Windows) |
 
 `search_docs` reads docs.truba.gov.tr into a copy on your computer the first
@@ -296,6 +325,10 @@ What guards a submit:
 6. **Your approval.** The tools are marked as changing things, so clients ask
    before each call. Keep it that way: do not add them to an "always allow"
    list.
+7. **Limits fixed for the session.** The settings file is read once, when the
+   server starts, so the assistant cannot widen its own limits while it runs.
+   A change applies from the next session; `submit_limits` says when the file
+   has changed since the session started.
 
 The settings file (`~/.config/truba-mcp/config.toml`), with the defaults:
 
@@ -318,6 +351,22 @@ A job goes to the cluster of its partition: kolyoz-cuda goes to ARF-ACC.
 are per cluster, so for another job (with `cancel = "own"`) name the cluster.
 
 A misspelled or wrong setting is an error, never a wider limit.
+
+The assistant should never change this file: the server tells it so. To make
+sure, deny it writes to the file. In Claude Code, add this to the `permissions`
+in `~/.claude/settings.json`, next to what is already there:
+
+```json
+{
+  "permissions": {
+    "deny": ["Edit(~/.config/truba-mcp/**)"]
+  }
+}
+```
+
+The rule stops Claude Code's file tools from changing the file, and shell
+commands too where Claude Code's sandbox is on. In other assistants, use their
+permission settings to the same end.
 
 ## Develop
 

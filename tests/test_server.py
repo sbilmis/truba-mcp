@@ -135,7 +135,7 @@ def test_tools_are_listed_read_only():
 READ_TOOLS = {"check_connection", "quota", "my_jobs", "job_details", "why_pending",
               "job_history", "job_efficiency", "job_usage", "efficiency_summary", "wait_times",
               "partitions", "check_job_script", "find_module", "list_files", "read_file",
-              "search_docs", "truba_guide"}
+              "search_docs", "truba_guide", "why_failed"}
 
 
 def test_schemas_suit_every_client():
@@ -517,3 +517,58 @@ def test_script_chdir_is_not_overridden(local):
     r = call("check_job_script", {"script": script})
     assert "--chdir" not in log.read_text()
     assert any("/arf/scratch" in p for p in r.structured_content["problems"])
+
+
+# --- why_failed -------------------------------------------------------------------
+# The path guard (GNU realpath -e) does not run here, so no output file is read:
+# the cause comes from accounting alone. Reading the files is tested on TRUBA.
+
+WHY_SACCT = r"""#!/bin/sh
+echo "$*" > "$STUB_LOG.sacct"
+case "$*" in *SubmitLine*) ;; *) exit 0 ;; esac
+case "$*" in *7300001*) ;; *) exit 0 ;; esac
+printf '7300001\t7300001\ttrain\tOUT_OF_MEMORY\t0:125\t0:0\torfoz\t56\t1\tbilling=56,cpu=56,mem=121520M,node=1\t\t610\t60\torfoz12\t2026-12-25T10:00:00\t2026-12-25T10:10:10\t/arf/scratch/tester/run\tsbatch --qos=normal -o "out %%j.txt" job.sh\n'
+printf '7300001.batch\t7300001.batch\tbatch\tOUT_OF_MEMORY\t0:125\t\t\t56\t1\tcpu=56,mem=121520M,node=1\t118G\t610\t\torfoz12\t2026-12-25T10:00:00\t2026-12-25T10:10:10\t/arf/scratch/tester/run\t\n'
+printf '7300001.extern\t7300001.extern\textern\tCOMPLETED\t0:0\t\t\t56\t1\tcpu=56,mem=121520M,node=1\t1M\t610\t\torfoz12\t2026-12-25T10:00:00\t2026-12-25T10:10:10\t/arf/scratch/tester/run\t\n'
+"""
+
+
+def stub(local, name, body):
+    r, _ = local
+    f = Path(r.env["PATH"].split(":", 1)[0]) / name
+    f.write_text(body)
+    f.chmod(f.stat().st_mode | stat.S_IEXEC)
+
+
+def test_why_failed_from_accounting(local):
+    _, log = local
+    stub(local, "sacct", WHY_SACCT)
+    r = call("why_failed", {"job_id": "7300001"})
+    assert not r.is_error, r.content
+    out = r.structured_content
+    assert (out["cluster"], out["cause"]) == ("arf", "out_of_memory")
+    assert "118.0 GB" in out["explanation"] and "2,170 MB" in out["fix"][0]
+    assert [s["step"] for s in out["steps_that_did_not_complete"]] == ["batch"]
+    # The command line's -o, with the job ID filled in, in the job's folder.
+    assert out["log_files"]["output"] == "/arf/scratch/tester/run/out 7300001.txt"
+    assert out["log_files"]["read"] == [] and "content_note" not in out
+    assert any("could be read" in n for n in out["notes"])
+    assert "-j 7300001 " in Path(f"{log}.sacct").read_text()
+
+
+def test_why_failed_uses_slurms_record_while_it_has_one(local):
+    stub(local, "sacct", WHY_SACCT)
+    stub(local, "scontrol", "#!/bin/sh\necho 'JobId=7300001 StdErr=/arf/scratch/tester/e.txt "
+                            "StdIn=/dev/null StdOut=/arf/scratch/tester/o.txt Power='\n")
+    out = call("why_failed", {"job_id": "7300001"}).structured_content
+    assert out["log_files"]["output"] == "/arf/scratch/tester/o.txt"
+    assert out["log_files"]["error"] == "/arf/scratch/tester/e.txt"
+    assert out["log_files"]["found_from"] == "Slurm's record of the job"
+
+
+def test_why_failed_refuses_what_is_not_one_job(local):
+    stub(local, "sacct", WHY_SACCT)
+    for bad in ("7300001.batch", "1,2", "abc", "12_[1-3]", "7300001;id"):
+        assert call("why_failed", {"job_id": bad}).is_error, bad
+    r = call("why_failed", {"job_id": "4242"})
+    assert r.is_error and "No job 4242 of yours" in r.content[0].text
