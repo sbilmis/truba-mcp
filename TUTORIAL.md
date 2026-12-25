@@ -115,6 +115,12 @@ same time, your QOS, and your disk and file quota.
 
 > Which partitions are there, and how busy are they?
 
+> Is a maintenance planned?
+
+A job whose time limit runs into a planned maintenance waits until the
+maintenance is over; `check_job_script` and `why_pending` tell you, and how
+short the time limit must be to run before it.
+
 **Software** (`find_module`)
 
 > Is GROMACS installed? Which versions?

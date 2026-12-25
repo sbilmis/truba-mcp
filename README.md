@@ -52,15 +52,15 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 | `quota` | Core-hours, cores at the same time, QOS limits, disk quota, held jobs | `myquota` (shipped with this server) |
 | `my_jobs` | Your jobs in the queue, with GPUs asked for and reasons explained | `squeue` |
 | `job_details` | Everything about one job, optionally its batch script | `scontrol show job`, `scontrol write batch_script` |
-| `why_pending` | Why a job waits, in plain words, with its priority components | `squeue`, `sprio` |
+| `why_pending` | Why a job waits, in plain words, with its priority components; names a planned maintenance that holds its nodes, and the time limit that would let it run first | `squeue`, `sprio`, `scontrol show reservation` |
 | `job_history` | Recent jobs, filterable by state (FAILED, TIMEOUT, ...); cores given and asked for | `sacct` |
 | `why_failed` | Why a job failed, with TRUBA's fix: out of memory, time limit, a module or Python package not found, no GPU seen, a Python error and more, from its state and the end of its output files ([below](#why-did-a-job-fail)) | `sacct`, `scontrol`, the job's output files |
 | `job_efficiency` | How well one finished job used its cores and memory | `seff` |
 | `job_usage` | Is a running or finished job using its cores and GPUs: core use, each GPU now, and the job's GPU log ([below](#is-the-job-using-what-it-reserves)) | `sacct`, `sstat`, `srun --overlap nvidia-smi` |
 | `efficiency_summary` | Your finished jobs of the last days: idle core-hours, time used against the limit, peak memory, advice per job | `sacct` |
 | `wait_times` | How long your own jobs really waited, by partition and time limit | `sacct` |
-| `partitions` | Partitions now: limits, idle and busy cores | `sinfo`, `scontrol show partition` |
-| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted; flags a job larger than the cores your account may use at the same time, which Slurm accepts but never starts; hints when the job would leave cores or GPUs idle | `sbatch --test-only`, `sacctmgr` |
+| `partitions` | Partitions now: limits, idle and busy cores; planned maintenance and other reservations, with how many nodes of each partition they hold | `sinfo`, `scontrol show partition`, `scontrol show reservation` |
+| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted; flags a job larger than the cores your account may use at the same time, which Slurm accepts but never starts; hints when the job would leave cores or GPUs idle; says when its time limit runs into a planned maintenance | `sbatch --test-only`, `sacctmgr`, `scontrol show reservation` |
 | `find_module` | Installed software modules matching a name | `module avail` |
 | `list_files`, `read_file` | Folders and text files (job output, scripts) in home and scratch | `find`, `head`, `tail` |
 | `search_docs` | Search docs.truba.gov.tr (a copy on your computer, refreshed weekly), the `myquota` tips and your own notes | your computer |

@@ -59,8 +59,10 @@ CLUSTERS = ("arf", "arf-acc")
 ACC_PARTITIONS = {"kolyoz-cuda", "palamut-cuda"}
 ARF_ACC_PARTITIONS = ACC_PARTITIONS
 ACC_DEFAULT_PARTITION = "kolyoz-cuda"
-# A job without --time gets the partition's DefaultTime: 2 minutes on kolyoz-cuda.
-DEFAULT_TIME_S = {"kolyoz-cuda": 120}
+# A job without --time gets the partition's DefaultTime: 2 minutes on every
+# partition of ARF and ARF-ACC (scontrol show partition, 2026-12-25).
+DEFAULT_TIME_S = {p: 120 for p in ("hamsi", "orfoz", "barbun", "smp", "debug", "akya-cuda",
+                                   "barbun-cuda", "kolyoz-cuda")}
 GPU_TYPES = {"kolyoz-cuda": ("H100", "H200")}
 # kolyoz-cuda needs --nodes too, but a range such as 1-2 is accepted there.
 NODES_GIVEN = {"kolyoz-cuda"}
@@ -574,8 +576,9 @@ PENDING_REASONS = {
                    "trubadestek@tubitak.gov.tr to release it.",
     "JobHeldAdmin": "Held by the administrators. Ask trubadestek@tubitak.gov.tr why.",
     "ReqNodeNotAvail": "A node the job can use is down, drained or reserved (often for "
-                       "maintenance). The reason lists the nodes; it starts when they "
-                       "return.",
+                       "maintenance: a job whose time limit reaches into a maintenance "
+                       "waits until it is over). The reason lists the nodes; it starts "
+                       "when they return.",
     "PartitionTimeLimit": "The time limit is longer than the partition allows. It will not "
                           "start: lower it with scontrol update JobId=JOBID "
                           "TimeLimit=HH:MM:SS. On TRUBA scontrol then prints an error about "

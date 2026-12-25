@@ -572,3 +572,64 @@ def test_why_failed_refuses_what_is_not_one_job(local):
         assert call("why_failed", {"job_id": bad}).is_error, bad
     r = call("why_failed", {"job_id": "4242"})
     assert r.is_error and "No job 4242 of yours" in r.content[0].text
+
+
+# --- reservations (maintenance) ---------------------------------------------------
+# A maintenance from 08:00 the next morning that holds orfoz7 and both hamsi nodes;
+# "now" on the cluster is fixed by a date stub.
+
+RESV_LINE = ("ReservationName=bakim StartTime=2027-01-02T08:00:00 EndTime=2027-01-03T18:00:00 "
+             "Duration=1-10:00:00 Nodes=orfoz7,hamsi[1-2] NodeCnt=3 CoreCnt=224 "
+             "Features=(null) PartitionName=(null) Flags=MAINT,IGNORE_JOBS,SPEC_NODES "
+             "TRES=cpu=224 Users=root Groups=(null) Accounts=(null) Licenses=(null) "
+             "State=INACTIVE BurstBuffer=(null) Watts=n/a MaxStartDelay=(null)")
+
+
+@pytest.fixture
+def maint(local):
+    stub(local, "date", "#!/bin/sh\necho 2027-01-01T12:00:00\n")
+    stub(local, "scontrol", "#!/bin/sh\ncase \"$1 $2\" in\n"
+                            f"  \"show reservation\") echo '{RESV_LINE}'; exit 0 ;;\n"
+                            "  \"show hostnames\") printf 'orfoz7\\nhamsi1\\nhamsi2\\n'; exit 0 ;;\n"
+                            "esac\n" + STUBS["scontrol"].split("\n", 1)[1])
+    stub(local, "sinfo", "#!/bin/sh\ncase \"$*\" in\n"
+                         "  *-N*) printf 'orfoz7 orfoz\\norfoz8 orfoz\\norfoz7 debug\\n"
+                         "hamsi1 hamsi\\nhamsi2 hamsi\\n'; exit 0 ;;\nesac\n"
+                         + STUBS["sinfo"].split("\n", 1)[1])
+    return local
+
+
+def test_partitions_list_the_maintenance(maint):
+    out = call("partitions").structured_content
+    (r,) = out["reservations"]
+    assert (r["name"], r["maintenance"], r["start"], r["end"]) == (
+        "bakim", True, "2027-01-02 08:00", "2027-01-03 18:00")
+    assert r["partitions"] == {"debug": "1 of 1 nodes", "hamsi": "2 of 2 nodes",
+                               "orfoz": "1 of 2 nodes"}
+    assert r["cluster"] == "arf" and not r["you_may_use_it"]
+    assert "ends before the maintenance starts" in out["note"]
+
+
+def test_partitions_without_reservations(local):
+    out = call("partitions").structured_content
+    assert out["reservations"] == [] and "No maintenance" in out["note"]
+
+
+def test_why_pending_names_the_maintenance(maint):
+    # The stub's job 777 waits on hamsi with a time limit of one day.
+    (j,) = call("why_pending", {"job_id": "777"}).structured_content["jobs"]
+    (text,) = j["maintenance"]
+    assert "holds all 2 nodes of hamsi" in text and "waiting until 2027-01-03 18:00" in text
+    assert "With a time limit under 20 hours" in text
+
+
+def test_check_job_script_names_the_maintenance(maint):
+    # The stub's sbatch places the job on orfoz7, one of the two orfoz nodes.
+    sc = call("check_job_script", {"script": ORFOZ_112.replace(
+        "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 3-00:00:00")}).structured_content
+    (m,) = sc["maintenance"]
+    assert (m["nodes_held"], m["partition_nodes"]) == (1, 2)
+    assert m["effect"] in sc["notes"] and "estimate already allows" in sc["notes"][-1]
+    short = call("check_job_script", {"script": ORFOZ_112.replace(
+        "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 10:00:00")}).structured_content
+    assert "maintenance" not in short

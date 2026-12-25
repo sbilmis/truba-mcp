@@ -224,7 +224,7 @@ def test_the_job_facts():
                                            (86400, "1 day"), (3 * 86400, "3 days"),
                                            (90000, "25 hours"), (86400 + 60, "24 h 01 min")])
 def test_spans(seconds, text):
-    assert failures._span(seconds) == text
+    assert failures.span(seconds) == text
 
 
 def test_one_core():

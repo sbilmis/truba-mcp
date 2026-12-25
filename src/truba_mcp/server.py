@@ -42,7 +42,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import analysis, context, failures, rules, submit, webdocs
+from . import analysis, context, failures, maintenance, rules, submit, webdocs
 from .docs import DocIndex
 from .remote import Remote, RemoteError
 
@@ -67,7 +67,8 @@ how-to questions and policies, and say when an answer comes only from the docs.
 check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
 without submitting, and compares the job with how many cores its account may
 use at the same time, which sbatch --test-only does not check (core_limit in
-its result).
+its result). Planned maintenance is a reservation: partitions lists it, and
+check_job_script and why_pending say when a job's time limit runs into it.
 
 When a job failed, why_failed names the cause from its state and the end of
 its output, with TRUBA's fix.
@@ -443,7 +444,10 @@ PENDING_FIELDS = ["job_id", "state", "partition", "account", "qos", "cpus", "nod
 async def why_pending(job_id: str = "", cluster: AnyCluster = "auto") -> dict[str, Any]:
     """Explain why a job is waiting: its reason in plain words, its priority
     components (sprio) and Slurm's start estimate. Without job_id, covers all of
-    the user's waiting jobs (up to 20 per cluster), on ARF and ARF-ACC.
+    the user's waiting jobs (up to 20 per cluster), on ARF and ARF-ACC. A job
+    whose time limit runs into a planned maintenance (or another reservation)
+    on its partition's nodes gets a maintenance entry: the dates, and the time
+    limit that would let it run before.
     """
     if job_id:
         _job_id(job_id)
@@ -496,16 +500,23 @@ async def _why_pending(job_id: str, c: str) -> dict[str, Any]:
 squeue -h -j "$ids" -o $'%i\\t%T\\t%P\\t%a\\t%q\\t%C\\t%D\\t%b\\t%l\\t%Q\\t%S\\t%V\\t%r\\t%j'
 echo "@@SPRIO"
 sprio -l -j "$ids" 2>&1
-"""
+{maintenance.SCRIPT}"""
     out, err, rc = await _run(script, *args, cluster=c)
     sec = _sections(out)
     jobs = [{"cluster": c, **j} for j in _rows(sec.get("", ""), PENDING_FIELDS)]
     if not jobs:
         return {"jobs": []}
+    snap = maintenance.parse(sec)
     for j in jobs:
         j["reason_explained"] = (rules.explain_reason(j["reason"], j["job_id"]) or
                                  "No TRUBA-specific explanation; see the Slurm squeue "
                                  "documentation for this reason code.")
+        if snap.reservations and j["state"] == "PENDING":
+            secs = rules.walltime_seconds(j["time_limit"])
+            held = [e["effect"] for p in j["partition"].split(",")
+                    for e in maintenance.effects(snap, p, secs)]
+            if held:
+                j["maintenance"] = held
         if j["state"] != "PENDING":
             j["note"] = f"This job is {j['state']}, not waiting."
     sprio = sec.get("SPRIO", "").strip()
@@ -881,15 +892,25 @@ async def wait_times(days: int = 30, cluster: AllClusters = "all") -> dict[str, 
 async def partitions(cluster: AllClusters = "all") -> dict[str, Any]:
     """The partitions now, on ARF and ARF-ACC: availability, time limits, node
     counts, cores allocated/idle/other/total, and limits from scontrol (default
-    memory per core, maximum time, default time, QOS).
+    memory per core, maximum time, default time, QOS). Also the reservations:
+    planned maintenance and nodes kept for others, when they start and end and
+    how many nodes of each partition they hold (scontrol show reservation).
     """
     script = (r"sinfo -h -o $'%P\t%a\t%l\t%D\t%C'" + "\n" +
-              'echo "@@SCONTROL"\nscontrol show partition -o\n')
+              'echo "@@SCONTROL"\nscontrol show partition -o\n' + maintenance.SCRIPT)
     results, errors = await _each(cluster, lambda c: _partitions(script, c))
-    out: dict[str, Any] = {"partitions": [p for c in results for p in results[c]],
+    resv = [{"cluster": c, **r} for c in results for r in results[c][1]]
+    out: dict[str, Any] = {"partitions": [p for c in results for p in results[c][0]],
+                           "reservations": resv,
                            "note": ("Idle cores are not always free: nodes planned for a "
                                     "waiting higher-priority job (plnd), reserved (resv) or "
                                     "drained count differently.")}
+    if not resv:
+        out["note"] += " No maintenance or other reservation is planned."
+    elif any(r["maintenance"] for r in resv):
+        out["note"] += (" A job runs on nodes held by a maintenance only if it ends before "
+                        "the maintenance starts: give long jobs a time limit that ends "
+                        "before it, or they wait until it is over.")
     if acc_remote is None:
         out["note"] += (" ARF-ACC (kolyoz-cuda) is not set up here; it needs TRUBA_ACC_HOST "
                         "and access to ARF-ACC.")
@@ -898,7 +919,7 @@ async def partitions(cluster: AllClusters = "all") -> dict[str, Any]:
     return out
 
 
-async def _partitions(script: str, c: str) -> list[dict[str, Any]]:
+async def _partitions(script: str, c: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     out, err, rc = await _run(script, cluster=c)
     if rc != 0:
         raise _fail(err, "sinfo failed")
@@ -924,7 +945,7 @@ async def _partitions(script: str, c: str) -> list[dict[str, Any]]:
             "max_nodes_per_job": kv.get("MaxNodes", ""),
             "qos": kv.get("QoS", ""), "state": kv.get("State", ""),
         })
-    return result
+    return result, maintenance.summary(maintenance.parse(sec))
 
 
 TEST_RE = re.compile(r"Job (\d+) to start at (\S+) using (\d+) processors on nodes (\S+) "
@@ -976,6 +997,11 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
     under problems: Slurm accepts it, but it never starts. core_limit gives the
     limit and how many of those cores the user's running jobs use now; a job
     that fits but must wait for them gets a note.
+
+    A job whose time limit, started now, would run into a planned maintenance
+    (or another reservation) on its partition's nodes gets a maintenance entry,
+    also given in notes: the dates, how many nodes it holds, and the time limit
+    that would let the job run before it.
     Allowed option names: """ + ", ".join(sorted(rules.ALLOWED_OPTIONS)) + "."
 
 
@@ -1080,7 +1106,7 @@ echo "@@PROGRAMS"
 if [ $# -gt 0 ] && cd "${{pd:-$HOME}}" 2>/dev/null; then
   cat -- "$@" 2>/dev/null | head -c 2000000 | grep -aohiE -e '{rules.GPU_SIGNS_ERE}' | tr 'A-Z' 'a-z' | sort -u | head -20
 fi
-{CORE_LIMIT}"""
+{CORE_LIMIT}{maintenance.SCRIPT}"""
     # Option values passed the OPTION_VALUE check above: no quotes or spaces.
     async def test_only() -> tuple[str, str, str]:
         out, err, _ = await _run(remote_script, workdir, programs_dir, account, *files,
@@ -1091,10 +1117,13 @@ fi
             key, eq, value = line.partition("=")
             if eq:
                 core[key.strip()] = value.strip()
+        resv.clear()
+        resv.update(sec)
         return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
 
     found: list[str] = []
     core: dict[str, str] = {}
+    resv: dict[str, str] = {}
     sbatch_out, now_s, err = await test_only()
     if found:
         lint = rules.check_script(script, opts, on, program_text=" ".join(found))
@@ -1149,6 +1178,14 @@ fi
             pass
         est["timezone"] = "cluster local time (Europe/Istanbul)"
         result["estimate"] = est
+        part = m.group(5)
+        secs = (rules.walltime_seconds(lint["directives"].get("time", ""))
+                or rules.DEFAULT_TIME_S.get(part))
+        held = maintenance.effects(maintenance.parse(resv), part, secs)
+        if held:
+            result["maintenance"] = held
+            notes.extend(e["effect"] for e in held)
+            notes.append("Slurm's start estimate already allows for this.")
     return result
 
 

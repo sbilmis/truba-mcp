@@ -203,9 +203,9 @@ def _gb(mb: float | None) -> float | None:
     return round(mb / 1024, 1) if mb else None
 
 
-def _span(seconds: int) -> str:
-    """3 days, 4 hours, 1 hour 05 min, 10 min, 45 s."""
-    seconds = max(seconds, 0)
+def span(seconds: float) -> str:
+    """3 days, 4 hours, 1 h 05 min, 10 min, 45 s."""
+    seconds = max(int(seconds), 0)
     d, rest = divmod(seconds, 86400)
     h, rest = divmod(rest, 3600)
     m, s = divmod(rest, 60)
@@ -264,8 +264,8 @@ def diagnose(rows: list[dict[str, str]], logs: dict[str, str], my_uid: str) -> d
         "job_id": job["job_id"], "name": job["name"], "state": state,
         "exit_code": job["exit_code"], "partition": partition, "nodes": nodes,
         "cores": cores, "node_list": job["node_list"], "start": job["start"],
-        "end": job["end"], "elapsed": _span(elapsed) if started else "never started",
-        "time_limit": _span(limit_min * 60) if limit_min else "",
+        "end": job["end"], "elapsed": span(elapsed) if started else "never started",
+        "time_limit": span(limit_min * 60) if limit_min else "",
         "memory_reserved_per_node_gb": _gb(mem_mb / nodes) if mem_mb and nodes else None,
         "peak_memory_one_task_gb": _gb(peak_mb), "workdir": job["workdir"],
     }
@@ -306,7 +306,7 @@ def diagnose(rows: list[dict[str, str]], logs: dict[str, str], my_uid: str) -> d
         longest = rules.DEBUG_MAX_WALLTIME_S if partition == "debug" else rules.MAX_WALLTIME_S
         fix = []
         if limit_min * 60 < longest:
-            fix.append(f"Give it more time with --time, up to {_span(longest)} on {partition}.")
+            fix.append(f"Give it more time with --time, up to {span(longest)} on {partition}.")
         fix.append("Work longer than that needs checkpoints: save progress regularly and "
                    "continue in a new job. More cores help only if the program uses them "
                    "(job_efficiency shows how busy they were).")

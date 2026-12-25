@@ -121,6 +121,12 @@ kullanabileceğini, QOS'unuzu, disk ve dosya kotanızı görürsünüz.
 
 > Hangi kuyruklar var, ne kadar dolular?
 
+> Planlı bir bakım var mı?
+
+Süre sınırı planlı bir bakıma denk gelen iş, bakım bitene kadar bekler;
+`check_job_script` ve `why_pending` bunu, bakımdan önce çalışabilmesi için süre
+sınırının ne kadar kısa olması gerektiğiyle birlikte söyler.
+
 **Yazılımlar** (`find_module`)
 
 > GROMACS kurulu mu? Hangi sürümleri var?

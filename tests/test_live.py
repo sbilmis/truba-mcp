@@ -166,6 +166,26 @@ def test_partitions_are_consistent():
             assert parts[name]["max_mem_per_cpu_mb"] == str(mb), name
 
 
+def test_reservations_match_scontrol():
+    """Maintenance and other reservations, as any user sees them; there were none
+    when this was written (2026-12-25), so a planned one is checked offline."""
+    names = {line.split()[0].split("=", 1)[1]
+             for line in sh("scontrol show reservation -o 2>/dev/null").splitlines()
+             if line.startswith("ReservationName=")}
+    out = ok("partitions", {"cluster": "arf"})
+    assert {r["name"] for r in out["reservations"]} == names
+    if not names:
+        assert "No maintenance or other reservation is planned" in out["note"]
+    for r in out["reservations"]:
+        assert r["partitions"] or not r["start"], r
+
+
+def test_default_time_is_what_the_rules_say():
+    for p in ok("partitions", {"cluster": "arf"})["partitions"]:
+        assert rules.walltime_seconds(p["default_time"]) == \
+            rules.DEFAULT_TIME_S[p["partition"]], p
+
+
 def test_find_module():
     assert ok("find_module", {"name": "gromacs"})["count"] > 0
     assert ok("find_module", {"name": "zzz-no-such-module"})["count"] == 0

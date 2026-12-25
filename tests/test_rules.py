@@ -351,3 +351,11 @@ def test_gpu_log_lines_run(tmp_path, ending, rc):
     assert "GPU 0 was busy 0% on average (2 looks" in out[-2] and "nothing ran on it" in out[-2]
     assert "GPU 1 was busy 96%" in out[-1] and "idle" not in out[-1]
     assert (tmp_path / "gpu-usage-42.csv").exists()
+
+
+@pytest.mark.parametrize("partition", ["hamsi", "orfoz", "debug", "akya-cuda", "kolyoz-cuda"])
+def test_no_time_gives_two_minutes_everywhere(partition):
+    # DefaultTime is 00:02:00 on every partition (scontrol show partition, 2026-12-25).
+    r = rules.check_script(f"#!/bin/bash\n#SBATCH -p {partition}\nsrun x\n")
+    assert any(f"No --time: {partition} gives such a job only 2 minutes" in w
+               for w in r["warnings"]), r["warnings"]
