@@ -16,7 +16,7 @@ rules as checked on the cluster. It works with:
 - Claude Code;
 - Codex;
 - Antigravity (`agy`);
-- Gemini CLI, with a Gemini API key or a Google Cloud account (not tested);
+- Gemini CLI, with a Gemini API key or a Google Cloud account;
 - Claude Desktop;
 - any other MCP client.
 
@@ -129,8 +129,9 @@ agy -p "Am I connected to TRUBA?" --settings '{"permissions":{"allow":["mcp(trub
 
 With a personal Google account, Gemini CLI no longer signs in: Google asks
 individual users to move to Antigravity, so use `agy` (above). The commands
-below are for a Gemini API key or a Google Cloud account; they have not been
-tested with truba-mcp.
+below are for a Gemini API key or a Google Cloud account. truba-mcp shows as
+Connected in `gemini mcp list`, but it has not been tried with questions in
+Gemini CLI.
 
 ```bash
 gemini mcp add --scope user -e TRUBA_HOST=USERNAME@172.16.6.11 --timeout 300000 \
