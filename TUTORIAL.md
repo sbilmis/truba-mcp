@@ -191,6 +191,13 @@ short jobs can start much sooner than estimated, because Slurm fits them into
 gaps in the schedule. On 2026-12-22 one-minute test jobs started within a
 minute on five of the seven partitions, against estimates of days to weeks.
 
+Because this job runs for two days, the answer also suggests a 15-minute test
+first, on the debug partition with hamsi nodes (`-p debug -C hamsi -t
+00:15:00`) and a short input. A long job can wait days to start; a wrong path
+or module then shows only after that wait, while the test shows it the same
+day. For a job on smp or on ARF-ACC, which have no debug partition, the test is
+the same job with `-t 00:15:00`.
+
 ### GPU jobs: cores and GPUs go together
 
 On the GPU partitions TRUBA checks the cores and the GPUs of a job together:

@@ -192,6 +192,11 @@ Slurm's start estimate (`sbatch --test-only`) is pessimistic for small, short
 jobs: on {checked}, one-minute test jobs started within a minute on five of
 seven partitions against estimates of days to weeks.
 
+Test a large job (several nodes, or a day or more) for 15 minutes first, with
+a small input: on debug with its node type (`-p debug -C orfoz -t 00:15:00`;
+also hamsi, barbun, akya-cuda, barbun-cuda), and on smp or kolyoz-cuda, which
+have no debug partition, with `-t 00:15:00`. TRUBA accepts these (checked).
+
 ```bash
 #!/bin/bash
 #SBATCH -p hamsi

@@ -9,6 +9,7 @@ the server always runs it as well.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # When the rules below were last checked on TRUBA from a regular user account.
 CHECKED = "2026-12-22"
@@ -608,3 +609,42 @@ def explain_reason(reason: str, job_id: str | None = None) -> str | None:
     if text and job_id:
         text = text.replace("JOBID", job_id)
     return text
+
+
+# A short test run before a large job: one that needs several nodes, or a day
+# or more, waits long to start, and a wrong path, module or input then shows
+# only after that wait. debug (at most 4 hours) has nodes of each ARF type,
+# chosen with -C; smp and ARF-ACC have no debug partition, so the test runs
+# there with a short time limit. TRUBA accepted each suggested test run with
+# sbatch --test-only on 2026-12-25 (a 2-node, 3-day orfoz job was estimated to
+# start in 13 days, its 15-minute debug test in under 3 hours).
+TEST_FIRST_NODES = 2
+TEST_FIRST_SECONDS = 86400
+TEST_TIME = "00:15:00"
+DEBUG_FEATURES = {"hamsi": "hamsi", "orfoz": "orfoz", "barbun": "barbun",
+                  "akya-cuda": "akya-cuda", "barbun-cuda": "barbun-cuda"}
+
+
+def test_first(partition: str, nodes: int, seconds: int | None,
+               cpus: int) -> dict[str, Any] | None:
+    """The options and reason for a 15-minute test run before a large job, or
+    None for a job that is small, short or already a test on debug."""
+    if partition == "debug" or (nodes < TEST_FIRST_NODES
+                                and (seconds or 0) < TEST_FIRST_SECONDS):
+        return None
+    from .failures import span
+    size = (f"{cpus} cores on {nodes} node{'s' * (nodes != 1)}"
+            + (f" for {span(seconds)}" if seconds else ""))
+    feature = DEBUG_FEATURES.get(partition)
+    if feature:
+        options = {"partition": "debug", "constraint": feature, "time": TEST_TIME}
+        where = f"on the debug partition, on {partition} nodes (-p debug -C {feature})"
+    else:
+        options = {"time": TEST_TIME}
+        where = f"on {partition} with -t {TEST_TIME}"
+    return {"options": options,
+            "why": (f"This is a large job ({size}). Test the same script for 15 minutes "
+                    f"first, {where}, with a small input or a few steps (and fewer nodes "
+                    f"if it uses many). A short test usually starts much sooner, and a "
+                    f"wrong path, module or input then shows before this job's wait: "
+                    f"check_job_script with options {options} gives its start estimate.")}

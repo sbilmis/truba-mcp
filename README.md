@@ -66,7 +66,7 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
 | `efficiency_summary` | Your finished jobs of the last days: idle core-hours, time used against the limit, peak memory, advice per job | `sacct` |
 | `wait_times` | How long your own jobs really waited, by partition and time limit | `sacct` |
 | `partitions` | Partitions now: limits, idle and busy cores; planned maintenance and other reservations, with how many nodes of each partition they hold | `sinfo`, `scontrol show partition`, `scontrol show reservation` |
-| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted; flags a job larger than the cores your account may use at the same time, which Slurm accepts but never starts; hints when the job would leave cores or GPUs idle; says when its time limit runs into a planned maintenance | `sbatch --test-only`, `sacctmgr`, `scontrol show reservation` |
+| `check_job_script` | TRUBA rule check plus start and end estimate, nothing submitted; flags a job larger than the cores your account may use at the same time, which Slurm accepts but never starts; hints when the job would leave cores or GPUs idle; says when its time limit runs into a planned maintenance; suggests a 15-minute test run first (on debug, with the same node type) for a job of several nodes or a day or more | `sbatch --test-only`, `sacctmgr`, `scontrol show reservation` |
 | `find_module` | Installed software modules matching a name | `module avail` |
 | `list_files`, `read_file` | Folders and text files (job output, scripts) in home and scratch | `find`, `head`, `tail` |
 | `search_docs` | Search docs.truba.gov.tr (a copy on your computer, refreshed weekly), the `myquota` tips and your own notes | your computer |

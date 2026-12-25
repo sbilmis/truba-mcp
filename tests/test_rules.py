@@ -359,3 +359,21 @@ def test_no_time_gives_two_minutes_everywhere(partition):
     r = rules.check_script(f"#!/bin/bash\n#SBATCH -p {partition}\nsrun x\n")
     assert any(f"No --time: {partition} gives such a job only 2 minutes" in w
                for w in r["warnings"]), r["warnings"]
+
+
+
+@pytest.mark.parametrize("partition, nodes, seconds, options", [
+    ("orfoz", 1, 2 * 3600, None),                         # small and short
+    ("debug", 4, 4 * 3600, None),                         # already a test
+    ("orfoz", 2, 3600, {"partition": "debug", "constraint": "orfoz", "time": "00:15:00"}),
+    ("hamsi", 1, 86400, {"partition": "debug", "constraint": "hamsi", "time": "00:15:00"}),
+    ("akya-cuda", 1, 2 * 86400,
+     {"partition": "debug", "constraint": "akya-cuda", "time": "00:15:00"}),
+    ("smp", 1, 3 * 86400, {"time": "00:15:00"}),
+    ("kolyoz-cuda", 1, 3 * 86400, {"time": "00:15:00"}),
+])
+def test_test_first(partition, nodes, seconds, options):
+    t = rules.test_first(partition, nodes, seconds, 56)
+    assert (t["options"] if t else None) == options
+    if t:
+        assert "15 minutes" in t["why"] and str(options) in t["why"]

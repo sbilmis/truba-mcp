@@ -202,6 +202,13 @@ gittikçe değişir. Küçük ve kısa işler tahminden çok daha önce başlaya
 dakikalık deneme işleri yedi kuyruğun beşinde bir dakika içinde başladı;
 tahminler ise günlerden haftalara kadar uzanıyordu.
 
+Bu iş iki gün sürdüğü için yanıt, önce 15 dakikalık bir deneme de önerir:
+debug kuyruğunda, hamsi düğümlerinde (`-p debug -C hamsi -t 00:15:00`), küçük
+bir girdiyle. Uzun bir işin başlaması günler sürebilir; yanlış bir yol ya da
+modül ancak bu beklemeden sonra ortaya çıkar, deneme ise aynı gün gösterir.
+debug kuyruğu olmayan smp ve ARF-ACC işlerinde deneme, aynı işin `-t 00:15:00`
+ile çalıştırılmasıdır.
+
 ### GPU işleri: çekirdekler ve GPU'lar birlikte
 
 GPU kuyruklarında TRUBA bir işin çekirdeklerini ve GPU'larını birlikte

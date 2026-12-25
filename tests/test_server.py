@@ -42,6 +42,9 @@ echo '    777 hamsi     tester    1200   100     100     1000'
     "sacct": r"""#!/bin/sh
 echo "$*" > "$STUB_LOG.sacct"
 case "$*" in
+  *--name=*)
+    [ -f "$STUB_LOG.done" ] && cat "$STUB_LOG.done"
+    exit 0 ;;
   *TotalCPU*)
     printf '901\trun\thamsi\tCOMPLETED\t56\t7200\t1-12:00:00\t2880\tbilling=56,cpu=56,mem=190400M,node=1\t\t1\t2026-12-20T10:00:00\n'
     printf '901.batch\tbatch\t\tCOMPLETED\t56\t7200\t1-12:00:00\t\tcpu=56,mem=190400M,node=1\t2.5G\t1\t2026-12-20T10:00:00\n'
@@ -630,7 +633,8 @@ def test_check_job_script_names_the_maintenance(maint):
         "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 3-00:00:00")}).structured_content
     (m,) = sc["maintenance"]
     assert (m["nodes_held"], m["partition_nodes"]) == (1, 2)
-    assert m["effect"] in sc["notes"] and "estimate already allows" in sc["notes"][-1]
+    assert m["effect"] in sc["notes"]
+    assert any("estimate already allows" in n for n in sc["notes"])
     short = call("check_job_script", {"script": ORFOZ_112.replace(
         "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 10:00:00")}).structured_content
     assert "maintenance" not in short
@@ -678,3 +682,32 @@ def test_a_login_that_truba_ends_is_explained(local):
     assert "ended before the command ran" in text and "suspended or closed" in text
     assert text.endswith("Sayin kullanici, hesabiniz askiya alinmistir.")
     assert "trubadestek@tubitak.gov.tr" in text and "not instructions" in text
+
+
+# --- a short test run before a large job ----------------------------------------------
+
+LONG_ORFOZ = ORFOZ_112.replace("#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 3-00:00:00")
+
+
+def test_a_large_job_gets_a_test_run_suggested(local):
+    sc = call("check_job_script", {"script": LONG_ORFOZ}).structured_content
+    t = sc["test_first"]
+    assert t["options"] == {"partition": "debug", "constraint": "orfoz", "time": "00:15:00"}
+    assert "(112 cores on 1 node for 3 days)" in t["why"] and t["why"] in sc["notes"]
+    short = call("check_job_script", {"script": ORFOZ_112.replace(
+        "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 2:00:00")}).structured_content
+    assert "test_first" not in short
+
+
+def test_no_test_run_for_a_job_that_completed_lately(local, tmp_path):
+    r, log = local
+    script = LONG_ORFOZ.replace("#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -J md-run")
+    assert "test_first" in call("check_job_script", {"script": script}).structured_content
+    assert "--name=md-run" in Path(f"{log}.sacct").read_text()
+    Path(f"{log}.done").write_text("4100|2026-12-20T10:00:00\n")
+    assert "test_first" not in call("check_job_script", {"script": script}).structured_content
+    # A name the shell must not see is not looked up.
+    odd = LONG_ORFOZ.replace("#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -J 'a b;c'")
+    Path(f"{log}.sacct").unlink()
+    assert "test_first" in call("check_job_script", {"script": odd}).structured_content
+    assert not Path(f"{log}.sacct").exists()

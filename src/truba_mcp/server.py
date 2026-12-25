@@ -102,6 +102,7 @@ LOCAL_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
 
 JOB_ID = re.compile(r"^\d+(_(\d+|\[[\d,\-%]+\]))?(\+\d+)?$")
 ACCOUNT = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+JOB_NAME = re.compile(r"^[A-Za-z0-9_.+\-]{1,128}$")
 MODULE_QUERY = re.compile(r"^[A-Za-z0-9_.+\-/]{1,64}$")
 
 mcp = MCPServer("truba", instructions=INSTRUCTIONS, version="0.1.0")
@@ -1070,6 +1071,11 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
     (or another reservation) on its partition's nodes gets a maintenance entry,
     also given in notes: the dates, how many nodes it holds, and the time limit
     that would let the job run before it.
+
+    A large job (several nodes, or a day or more) that the user has not run to
+    completion under the same job name in the last 30 days gets test_first:
+    options for a 15-minute test run (on debug, with the same node type), also
+    given in notes.
     Allowed option names: """ + ", ".join(sorted(rules.ALLOWED_OPTIONS)) + "."
 
 
@@ -1089,7 +1095,7 @@ async def check_job_script(script: str = "", script_path: str = "",
             raise ToolError(f"Unusual characters in the value of {k}: {v!r}")
     script, path = await _script_text(script, script_path)
     workdir = path.rsplit("/", 1)[0] if path.startswith("/arf/scratch/") else ""
-    return await _check(script, opts, workdir, cluster)
+    return await _check(script, opts, workdir, cluster, name=path.rsplit("/", 1)[-1])
 
 
 async def _script_text(script: str, script_path: str) -> tuple[str, str]:
@@ -1139,10 +1145,11 @@ def _core_limit(core: dict[str, str], cpus: int,
 
 
 async def _check(script: str, opts: dict[str, str], workdir: str,
-                 cluster: str = "auto") -> dict[str, Any]:
+                 cluster: str = "auto", name: str = "") -> dict[str, Any]:
     """check_job_script's work: TRUBA's rules, then sbatch --test-only run in
     workdir (or /arf/scratch/USER when it does not exist yet), on the cluster
-    of the job's partition."""
+    of the job's partition. name is the script's file name: Slurm's job name
+    when the script sets none."""
     lint = rules.check_script(script, opts, "arf" if cluster == "auto" else cluster)
     on = lint["cluster"]
     _remote(on)
@@ -1160,7 +1167,11 @@ async def _check(script: str, opts: dict[str, str], workdir: str,
     account = opts.get("account") or lint["directives"].get("account", "")
     if account and not ACCOUNT.match(account):
         account = ""
-    remote_script = f"""wd=$1; pd=$2; ac=$3; shift 3
+    # A job of this name that completed lately: then no test run is suggested.
+    job_name = lint["directives"].get("job-name", "") or name
+    if not JOB_NAME.match(job_name):
+        job_name = ""
+    remote_script = f"""wd=$1; pd=$2; ac=$3; jn=$4; shift 4
 [ -n "$wd" ] && [ -d "$wd" ] || wd=/arf/scratch/$(id -un)
 date '+%Y-%m-%dT%H:%M:%S'
 echo "@@SBATCH"
@@ -1174,11 +1185,14 @@ echo "@@PROGRAMS"
 if [ $# -gt 0 ] && cd "${{pd:-$HOME}}" 2>/dev/null; then
   cat -- "$@" 2>/dev/null | head -c 2000000 | grep -aohiE -e '{rules.GPU_SIGNS_ERE}' | tr 'A-Z' 'a-z' | sort -u | head -20
 fi
-{CORE_LIMIT}{maintenance.SCRIPT}"""
+{CORE_LIMIT}{maintenance.SCRIPT}echo "@@DONEBEFORE"
+[ -n "$jn" ] && sacct -n -X -P -u "$(id -un)" -S now-30days -E now -s CD --name="$jn" \
+    -o JobID,End 2>/dev/null | tail -n 1
+"""
     # Option values passed the OPTION_VALUE check above: no quotes or spaces.
     async def test_only() -> tuple[str, str, str]:
-        out, err, _ = await _run(remote_script, workdir, programs_dir, account, *files,
-                                 cluster=on)
+        out, err, _ = await _run(remote_script, workdir, programs_dir, account, job_name,
+                                 *files, cluster=on)
         sec = _sections(out)
         found.extend(w for w in sec.get("PROGRAMS", "").split() if w not in found)
         for line in sec.get("CORELIMIT", "").splitlines():
@@ -1187,11 +1201,13 @@ fi
                 core[key.strip()] = value.strip()
         resv.clear()
         resv.update(sec)
+        done_before[:] = sec.get("DONEBEFORE", "").strip().split("|")
         return sec.get("SBATCH", "").strip(), sec.get("", "").strip(), err
 
     found: list[str] = []
     core: dict[str, str] = {}
     resv: dict[str, str] = {}
+    done_before: list[str] = []
     sbatch_out, now_s, err = await test_only()
     if found:
         lint = rules.check_script(script, opts, on, program_text=" ".join(found))
@@ -1254,6 +1270,14 @@ fi
             result["maintenance"] = held
             notes.extend(e["effect"] for e in held)
             notes.append("Slurm's start estimate already allows for this.")
+        nodes = lint["directives"].get("nodes", "1").split("-")[0]
+        test = rules.test_first(part, int(nodes) if nodes.isdigit() else 1, secs,
+                                est["cpus"])
+        if test and done_before and done_before[0]:
+            test = None     # the same job name completed in the last 30 days
+        if test:
+            result["test_first"] = test
+            notes.append(test["why"])
     return result
 
 

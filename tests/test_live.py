@@ -956,3 +956,37 @@ def test_idle_gpu_is_reported_while_running_and_after(partition, cores, test_dir
         assert any("did not use its GPU" in w for w in u["warnings"]), u
     finally:
         server.disable_submit_tools()
+
+
+# --- a short test run before a large job: TRUBA accepts the one suggested ---------------
+
+LARGE = {
+    "orfoz": job("-p orfoz", "-N 2", "--ntasks-per-node=112", "-t 3-00:00:00", "--qos=normal"),
+    "hamsi": job("-p hamsi", "-N 1", "--ntasks-per-node=56", "-t 1-00:00:00", "--qos=normal"),
+    "barbun": job("-p barbun", "-N 1", "--ntasks-per-node=40", "-t 2-00:00:00", "--qos=normal"),
+    "akya-cuda": job("-p akya-cuda", "-N 1", "--ntasks-per-node=10", "--gres=gpu:1",
+                     "-t 2-00:00:00", "--qos=normal"),
+    "barbun-cuda": job("-p barbun-cuda", "-N 1", "--ntasks-per-node=20", "--gres=gpu:1",
+                       "-t 2-00:00:00", "--qos=normal"),
+}
+
+
+@pytest.mark.parametrize("partition", sorted(LARGE))
+def test_the_suggested_test_run_is_accepted(partition):
+    big = ok("check_job_script", {"script": LARGE[partition]})
+    assert big["accepted"], big
+    test = big["test_first"]["options"]
+    assert test == {"partition": "debug", "constraint": partition, "time": "00:15:00"}
+    small = ok("check_job_script", {"script": LARGE[partition], "options": test})
+    assert small["accepted"] and small["problems"] == [], small
+    assert small["estimate"]["partition"] == "debug" and "test_first" not in small
+
+
+@needs_acc
+def test_the_suggested_kolyoz_test_run_is_accepted():
+    script = job("-p kolyoz-cuda", "-N 1", "--ntasks-per-node=16", "--gres=gpu:1",
+                 "-t 2-00:00:00", "--qos=normal")
+    big = ok("check_job_script", {"script": script})
+    assert big["accepted"] and big["test_first"]["options"] == {"time": "00:15:00"}, big
+    small = ok("check_job_script", {"script": script, "options": big["test_first"]["options"]})
+    assert small["accepted"] and "test_first" not in small, small
