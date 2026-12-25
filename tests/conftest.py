@@ -1,6 +1,6 @@
 import pytest
 
-from truba_mcp import server
+from truba_mcp import login, server
 
 
 @pytest.fixture(autouse=True)
@@ -12,3 +12,8 @@ def no_web_docs_offline(request, monkeypatch):
         monkeypatch.setattr(server, "_index", None)
         # Nor ARF-ACC, whatever TRUBA_ACC_HOST says; tests that want it stub it.
         monkeypatch.setattr(server, "acc_remote", None)
+        # Nor this computer's login files: an empty profile.d, unless a test
+        # writes one.
+        empty = request.getfixturevalue("tmp_path_factory").mktemp("login")
+        monkeypatch.setattr(login, "PROFILE_D", str(empty / "profile.d"))
+        monkeypatch.setattr(login, "MOTD", str(empty / "motd"))

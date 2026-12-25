@@ -42,9 +42,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import analysis, context, failures, maintenance, rules, submit, webdocs
+from . import analysis, context, failures, login, maintenance, rules, submit, webdocs
 from .docs import DocIndex
-from .remote import Remote, RemoteError
+from .remote import LoginEnded, Remote, RemoteError
 
 INSTRUCTIONS = """\
 Tools for TRUBA (Turkey's national HPC centre), working as the user's own
@@ -72,6 +72,12 @@ check_job_script and why_pending say when a job's time limit runs into it.
 
 When a job failed, why_failed names the cause from its state and the end of
 its output, with TRUBA's fix.
+
+TRUBA shows announcements and warnings about the user's own account at login,
+in a pop-up box that many SSH apps and editors never show. check_connection
+lists their titles and announcements gives the text: tell the user early in
+the conversation what they say, briefly and in the user's language, personal
+warnings first.
 
 Reserved cores and GPUs are charged whether the program uses them or not.
 Show the user check_job_script's resource_use hints before a job is
@@ -186,9 +192,32 @@ async def _run(script: str, *args: str, timeout: float = 60,
                cluster: str = "arf") -> tuple[str, str, int]:
     try:
         r = await _remote(cluster).run(script, args, timeout=timeout)
+    except LoginEnded as e:
+        raise ToolError(await _login_ended(str(e), cluster)) from None
     except RemoteError as e:
         raise ToolError(str(e)) from None
     return r.stdout, r.stderr, r.rc
+
+
+async def _login_messages(cluster: str) -> dict[str, Any]:
+    """What TRUBA's login scripts show this user (login.parse), read
+    from a shell that does not run them itself."""
+    tok = "TRUBA_MCP_" + secrets.token_hex(8)
+    r = await _remote(cluster).run(login.script(), (tok,), timeout=60, login=False)
+    return login.parse(r.stdout, tok)
+
+
+async def _login_ended(message: str, cluster: str) -> str:
+    """The error for a login that TRUBA's scripts end, with what they say."""
+    try:
+        text = login.summary(await _login_messages(cluster))
+    except RemoteError:
+        text = ""
+    if not text:
+        return message + " Log in with a terminal to read TRUBA's message."
+    return (f"{message} TRUBA's login messages for this account follow; tell the user "
+            f"what they say, and that trubadestek@tubitak.gov.tr can help. "
+            f"{DATA_NOTE}\n\n{text}")
 
 
 def _fail(stderr: str, fallback: str) -> ToolError:
@@ -305,7 +334,9 @@ async def check_connection() -> dict[str, Any]:
     as: for ARF, and for ARF-ACC when it is set up.
 
     Call this first when other tools fail. For each cluster it returns the user
-    name, login node, default Slurm account, Slurm version and cluster name.
+    name, login node, default Slurm account, Slurm version and cluster name,
+    and the titles of the announcements TRUBA shows at login (announcements
+    gives their text).
     """
     script = r"""
 echo "user=$(id -un)"
@@ -314,19 +345,56 @@ echo "default_account=$(sacctmgr -nP show user "$(id -un)" format=defaultaccount
 echo "slurm=$(sinfo -V 2>/dev/null)"
 echo "slurm_cluster=$(scontrol show config 2>/dev/null | awk '$1=="ClusterName"{print $3}')"
 """
+    msgs: dict[str, dict[str, Any]] = {}
+
     async def one(c: str) -> dict[str, Any]:
-        out, err, rc = await _run(script, timeout=30, cluster=c)
+        r, m = await asyncio.gather(_run(script, timeout=30, cluster=c),
+                                    _login_messages(c), return_exceptions=True)
+        if isinstance(r, BaseException):
+            raise r
+        out = r[0]
         info: dict[str, Any] = {"cluster": c}
         info.update(dict(l.split("=", 1) for l in out.splitlines() if "=" in l))
         info["ssh_destination"] = _remote(c).host
+        if isinstance(m, dict):
+            msgs[c] = m
         return info
     results, errors = await _each("all", one)
     out: dict[str, Any] = {"clusters": list(results.values())}
+    if msgs:
+        merged = login.merge(msgs)
+        out["announcements"] = [{"title": b["title"] or "(no title)", "clusters": b["clusters"]}
+                                for b in merged["announcements"]]
+        if out["announcements"]:
+            out["announcements_note"] = ("TRUBA shows these at login in a pop-up box, which "
+                                         "some SSH apps and editors never show: read them "
+                                         "with announcements and tell the user.")
     if errors:
         out["errors"] = errors
     if acc_remote is None:
         out["note"] = ("ARF-ACC (kolyoz-cuda) is not set up; with access to it, set "
                        "TRUBA_ACC_HOST.")
+    return out
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def announcements(cluster: AllClusters = "all") -> dict[str, Any]:
+    """What TRUBA shows the user at login, on ARF and ARF-ACC: announcement
+    boxes (TRUBA's pop-up, which some SSH apps and editors never show), the
+    text the login prints (warnings about the user's own account, a usage
+    summary) and the message of the day. Read by running TRUBA's login scripts
+    as the user, with the boxes captured as text; nothing is changed.
+
+    The texts are TRUBA's, in Turkish without accents: tell the user what they
+    say, in the user's language, personal warnings first.
+    """
+    results, errors = await _each(cluster, _login_messages)
+    out = login.merge(results)
+    out["content_note"] = DATA_NOTE
+    if not out["announcements"]:
+        out["note"] = "No announcement box at login now."
+    if errors:
+        out["errors"] = errors
     return out
 
 

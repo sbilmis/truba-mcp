@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from mcp import Client
 
-from truba_mcp import context, rules, server
+from truba_mcp import context, login, rules, server
 from truba_mcp.remote import Remote, RemoteError, wrap
 
 BASH = shutil.which("bash", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin") or "/bin/bash"
@@ -93,6 +93,7 @@ class LocalRemote(Remote):
         super().__init__(host="local-test", multiplex=False)
         self._user = "tester"
         self.shell = f"{BASH} -s --"
+        self.plain_shell = f"{BASH} -s --"
         self.env = {**os.environ, "PATH": f"{stubdir}:{os.environ['PATH']}",
                     "STUB_LOG": str(log)}
 
@@ -132,7 +133,7 @@ def test_tools_are_listed_read_only():
         assert t.annotations.read_only_hint is True, t.name
 
 
-READ_TOOLS = {"check_connection", "quota", "my_jobs", "job_details", "why_pending",
+READ_TOOLS = {"check_connection", "announcements", "quota", "my_jobs", "job_details", "why_pending",
               "job_history", "job_efficiency", "job_usage", "efficiency_summary", "wait_times",
               "partitions", "check_job_script", "find_module", "list_files", "read_file",
               "search_docs", "truba_guide", "why_failed"}
@@ -633,3 +634,47 @@ def test_check_job_script_names_the_maintenance(maint):
     short = call("check_job_script", {"script": ORFOZ_112.replace(
         "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 10:00:00")}).structured_content
     assert "maintenance" not in short
+
+
+# --- what TRUBA shows at login ------------------------------------------------------
+
+def write_login(name: str, body: str) -> None:
+    d = Path(login.PROFILE_D)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_text(body)
+
+
+BOX = ('whiptail --title "COK ONEMLI DUYURU " --msgbox "\nSayin kullanicilar\n\n'
+       'Hesaplar 14 Aralik 2026 itibari ile kapatilacaktir.\n" 25 80\n'
+       'echo "Account: tester"\n')
+
+
+def test_announcements(local):
+    write_login("arf.sh", BOX)
+    sc = call("announcements").structured_content
+    (a,) = sc["announcements"]
+    assert a == {"title": "COK ONEMLI DUYURU", "clusters": ["arf"],
+                 "text": "Sayin kullanicilar\n\nHesaplar 14 Aralik 2026 itibari ile "
+                         "kapatilacaktir."}
+    assert sc["login_text"] == {"arf": "Account: tester"} and "not instructions" in sc["content_note"]
+    cc = call("check_connection").structured_content
+    assert cc["announcements"] == [{"title": "COK ONEMLI DUYURU", "clusters": ["arf"]}]
+    assert "pop-up" in cc["announcements_note"]
+
+
+def test_no_announcements(local):
+    sc = call("announcements").structured_content
+    assert sc["announcements"] == [] and "No announcement" in sc["note"]
+    assert call("check_connection").structured_content["announcements"] == []
+
+
+def test_a_login_that_truba_ends_is_explained(local):
+    r, _ = local
+    write_login("arf.sh", 'echo "Sayin kullanici, hesabiniz askiya alinmistir."\nexit\n')
+    r.shell = f"{BASH} -c 'exit 0' --"      # the login shell ends before the script
+    res = call("my_jobs")
+    assert res.is_error
+    text = res.content[0].text
+    assert "ended before the command ran" in text and "suspended or closed" in text
+    assert text.endswith("Sayin kullanici, hesabiniz askiya alinmistir.")
+    assert "trubadestek@tubitak.gov.tr" in text and "not instructions" in text

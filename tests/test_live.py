@@ -180,6 +180,24 @@ def test_reservations_match_scontrol():
         assert r["partitions"] or not r["start"], r
 
 
+def test_announcements_match_truba_login_script():
+    """The box TRUBA's announcement script draws at login, read as text."""
+    titles = sh("f=/arf/scripts/login/script_duyuru.sh; [ -r $f ] && "
+                "grep -v '^[[:space:]]*#' $f | grep -o -- '--title \"[^\"]*\"' | "
+                "cut -d'\"' -f2").split("\n")
+    titles = [x.strip() for x in titles if x.strip()]
+    out = ok("announcements", {"cluster": "arf"})
+    got = [a["title"] for a in out["announcements"]]
+    for title in titles:
+        assert title in got, (title, got)
+    for a in out["announcements"]:
+        assert a["text"] and "\x1b" not in a["text"], a
+    assert "login_ends_session" not in out and "box_not_read" not in out
+    assert "Account:" in out["login_text"]["arf"]
+    cc = ok("check_connection")
+    assert set(got) <= {a["title"] for a in cc["announcements"]}
+
+
 def test_default_time_is_what_the_rules_say():
     for p in ok("partitions", {"cluster": "arf"})["partitions"]:
         assert rules.walltime_seconds(p["default_time"]) == \

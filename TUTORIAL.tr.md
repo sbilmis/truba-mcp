@@ -110,6 +110,16 @@ için klasördeki `CLAUDE.md` dosyasına `@AGENTS.md` satırını ekleyin. Dosya
 Bu soruları sırayla deneyin. İstediğiniz gibi, Türkçe ya da İngilizce
 sorabilirsiniz. Asistanın kullandığı araç parantez içinde.
 
+**TRUBA duyuruları** (`announcements`)
+
+> TRUBA'nın benim için bir duyurusu var mı?
+
+TRUBA önemli duyurularını, terminalle giriş yaptığınızda açılan bir pencerede
+gösterir; hesabınızla ilgili uyarıları da (örneğin hesabın askıya alınması ya
+da çekirdeklerini verimsiz kullanan işler) girişte yazar. Pek çok SSH
+uygulaması ve editör bu pencereyi hiç göstermez; asistan onu sizin için okur
+ve çoğu zaman kendiliğinden söyler.
+
 **Sınırlarınız** (`quota`)
 
 > TRUBA kotamdan ne kadar kaldı?
@@ -441,6 +451,7 @@ bu yüzden asistan onları azaltmanızı istemez. ARF-ACC'de (kolyoz-cuda) her
 | SSH was refused: the key was not accepted | 1.2. adım: SSH anahtarını kurun, sonra terminalden bir kez `ssh USERNAME@172.16.6.11` ile bağlanın. |
 | SSH does not know the host key | Terminalden bir kez `ssh USERNAME@172.16.6.11` çalıştırıp `yes` yanıtını verin. |
 | Hiç `truba` aracı yok | `claude mcp list` çalıştırın; `truba` yoksa 2. adımı yineleyip Claude Code'u yeniden başlatın. |
+| The login shell ended before the command ran | TRUBA'nın giriş betikleri, askıya alınmış ya da kapatılmış bir hesabın oturumunu sonlandırır; ileti nedenini TRUBA'nın kendi sözleriyle verir. İstenileni yapın ya da trubadestek@tubitak.gov.tr adresine yazın. |
 
 Bir ayarı değiştirmek için sunucuyu kaldırıp yeniden ekleyin:
 

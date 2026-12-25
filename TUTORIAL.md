@@ -104,6 +104,15 @@ line `@AGENTS.md` to the folder's `CLAUDE.md`.
 Try these questions in order. You can word them any way you like, in English or
 Turkish. The tool the assistant uses is in brackets.
 
+**TRUBA's announcements** (`announcements`)
+
+> Does TRUBA have any announcements for me?
+
+TRUBA shows important announcements in a pop-up box when you log in with a
+terminal, and warnings about your own account (for example a suspension, or
+jobs that use their cores poorly). Many SSH apps and editors never show the
+box; the assistant reads it for you, and usually mentions it on its own.
+
 **Your limits** (`quota`)
 
 > How much of my TRUBA quota is left?
@@ -425,6 +434,7 @@ works the same way, with 16 cores for each GPU.
 | SSH was refused: the key was not accepted | Step 1.2: set up the SSH key, then `ssh USERNAME@172.16.6.11` once from a terminal. |
 | SSH does not know the host key | Run `ssh USERNAME@172.16.6.11` once from a terminal and answer `yes`. |
 | No `truba` tools at all | Run `claude mcp list`; if `truba` is missing, repeat step 2 and restart Claude Code. |
+| The login shell ended before the command ran | TRUBA's login scripts end the session of a suspended or closed account; the message says why, in TRUBA's words. Do what it asks, or write to trubadestek@tubitak.gov.tr. |
 
 To change a setting, remove the server and add it again:
 

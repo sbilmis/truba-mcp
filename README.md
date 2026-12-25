@@ -42,13 +42,19 @@ New to this? Start with the [tutorial](TUTORIAL.md) ([Türkçe](TUTORIAL.tr.md))
   credential files (`~/.ssh`, keys, `.netrc` and similar) are refused. What
   the tools read from files is marked as data for the assistant: text in a job
   log is not an instruction to follow.
+* TRUBA puts important announcements in a **pop-up box at login**, which many
+  SSH apps and editors never show. `announcements` reads it as text (and
+  TRUBA's warnings about your own account), and the assistant is asked to tell
+  you about it. If TRUBA's login scripts end the session for your account
+  (suspended or closed), the tools say so, with TRUBA's message.
 * User input never reaches the shell unchecked: job IDs, account names,
   module names and `sbatch` options are validated, and only listed `sbatch`
   options are accepted.
 
 | Tool | What it answers | Uses |
 | --- | --- | --- |
-| `check_connection` | Can the login node be reached, as whom, which account | `id`, `sacctmgr`, `sinfo -V` |
+| `check_connection` | Can the login node be reached, as whom, which account; titles of TRUBA's announcements at login | `id`, `sacctmgr`, `sinfo -V` |
+| `announcements` | What TRUBA shows at login: the announcement pop-up (which some SSH apps and editors never show), warnings about your own account, the usage summary and the message of the day | TRUBA's login scripts, with the pop-up read as text |
 | `quota` | Core-hours, cores at the same time, QOS limits, disk quota, held jobs | `myquota` (shipped with this server) |
 | `my_jobs` | Your jobs in the queue, with GPUs asked for and reasons explained | `squeue` |
 | `job_details` | Everything about one job, optionally its batch script | `scontrol show job`, `scontrol write batch_script` |

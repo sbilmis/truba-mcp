@@ -48,6 +48,11 @@ class RemoteError(Exception):
     """A failure the model should see as a plain message."""
 
 
+class LoginEnded(RemoteError):
+    """The login shell ended before the script ran: TRUBA's login scripts end
+    the session for a suspended or closed account."""
+
+
 class _ConnectionFailed(Exception):
     """ssh exited with 255 before the script started."""
 
@@ -118,6 +123,8 @@ class Remote:
         # How the script is started on the far side; tests replace both.
         # TERM=dumb: login files that call tput or clear stay quiet.
         self.shell = "TERM=dumb bash -l -s --"
+        # Without the login files: for reading what they print (announcements).
+        self.plain_shell = "TERM=dumb bash -s --"
         self.env: dict[str, str] | None = None
         self.connect_timeout = 25.0
 
@@ -160,28 +167,30 @@ class Remote:
         return self._user
 
     async def run(self, script: str, args: tuple[str, ...] | list[str] = (),
-                  timeout: float = 60) -> Result:
-        """Run a script; retry once if the SSH connection itself failed.
+                  timeout: float = 60, login: bool = True) -> Result:
+        """Run a script, in a login shell unless login is False; retry once if
+        the SSH connection itself failed.
 
         The retry is safe because every script this server sends only reads.
         """
         try:
-            return await self._run_once(script, args, timeout)
+            return await self._run_once(script, args, timeout, login)
         except _ConnectionFailed:
             await asyncio.sleep(2)
         try:
-            return await self._run_once(script, args, timeout)
+            return await self._run_once(script, args, timeout, login)
         except _ConnectionFailed as e:
             raise RemoteError(explain_ssh_failure(self.host, e.stderr)) from None
 
     async def _run_once(self, script: str, args: tuple[str, ...] | list[str],
-                        timeout: float) -> Result:
+                        timeout: float, login: bool = True) -> Result:
         user = await self.login_user()
         if user == "root":
             raise RemoteError("TRUBA_HOST logs in as root. This server works only through "
                               "your normal user account: set TRUBA_HOST=USERNAME@172.16.6.11.")
 
-        remote_cmd = self.shell + "".join(" " + shlex.quote(a) for a in args)
+        remote_cmd = ((self.shell if login else self.plain_shell)
+                      + "".join(" " + shlex.quote(a) for a in args))
         proc = await asyncio.create_subprocess_exec(
             *self.command(remote_cmd),
             env=self.env,
@@ -241,8 +250,14 @@ class Remote:
         if rc == ROOT_EXIT and "refusing to run as root" in err:
             raise RemoteError("The remote account is root (uid 0). This server refuses to "
                               "work as root: point TRUBA_HOST at your normal user account.")
+        if not started and login:
+            raise LoginEnded(f"The login shell on {self.host} ended before the command ran "
+                             f"(exit {rc}). TRUBA's login scripts end the session for an "
+                             f"account that is suspended or closed (for example: portal "
+                             f"registration missing, jobs run on the login node, no active "
+                             f"academic record). {_tail(err, 300)}".rstrip())
         if not started:
-            raise RemoteError(f"The login shell on {self.host} exited before the command ran "
+            raise RemoteError(f"The shell on {self.host} exited before the command ran "
                               f"(exit {rc}): {_tail(err, 600)}")
         out = out.split(MARKER + "\n", 1)[1]
         if total > MAX_OUTPUT:
