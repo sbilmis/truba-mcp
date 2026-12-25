@@ -214,3 +214,49 @@ def find_submission(job_id: str, hosts: dict[str, str],
                 and e.get("host") in hosts):
             return e.get("cluster") or hosts[e["host"]]
     return None
+
+
+# On TRUBA a waiting job's priority grows with the time it has been able to
+# start (AccrueTime): PriorityWeightAge 1000, reached after PriorityMaxAge 14
+# days; fair share has no weight (scontrol show config, 2026-12-25). Within one
+# partition and QOS, age and job size are all that order the queue, so a job
+# cancelled and submitted again starts from the back.
+LONG_WAIT_S = 86400
+PRIORITY_MAX_AGE_DAYS = 14
+# Reasons of jobs that cannot start as they are: cancelling them loses nothing.
+NEVER_STARTS = ("JobHeld", "DependencyNeverSatisfied", "PartitionTimeLimit",
+                "PartitionNodeLimit", "BadConstraints", "launch failed requeued held")
+
+
+def _when(text: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+
+
+def long_wait(job: dict[str, str], now: str) -> str | None:
+    """Why cancelling this waiting job (scontrol show job -o, as key=value)
+    would throw away a long wait, or None when it would not."""
+    from .failures import span
+    if job.get("JobState") != "PENDING":
+        return None
+    reason = job.get("Reason", "")
+    if any(reason.startswith(r) for r in NEVER_STARTS):
+        return None
+    since = _when(job.get("AccrueTime", "")) or _when(job.get("EligibleTime", ""))
+    now_t = _when(now)
+    if since is None or now_t is None:
+        return None
+    waited = (now_t - since).total_seconds()
+    if waited < LONG_WAIT_S:
+        return None
+    share = min(waited / (PRIORITY_MAX_AGE_DAYS * 86400), 1.0)
+    job_id = job.get("JobId", "")
+    return (f"Not cancelled: job {job_id} has waited {span(waited)} in the queue (since "
+            f"{since:%Y-%m-%d %H:%M}). On TRUBA a waiting job's priority grows with that "
+            f"time, up to {PRIORITY_MAX_AGE_DAYS} days; this one has {share:.0%} of it, and "
+            f"the same job submitted again starts from zero. To give it a shorter time "
+            f"limit, scontrol update JobId={job_id} TimeLimit=HH:MM:SS keeps its place. "
+            f"Tell the user, and call cancel_job again with confirm_long_wait=true only if "
+            f"they still want it cancelled.")

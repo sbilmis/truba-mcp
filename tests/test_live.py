@@ -768,6 +768,9 @@ def test_submit_and_cancel_through_the_tools(test_dir, tmp_path, monkeypatch):
             line = sh(f"squeue -h -j {job_id} -o '%u %P %r'").split()
             assert line[1:] == ["debug", "JobHeldUser"]
             assert "not submitted with submit_job" in err("cancel_job", {"job_id": "1"})
+            # The long-wait check reads these; a held job has gained no age.
+            job = sh(f"scontrol show job -o {job_id}")
+            assert "AccrueTime=" in job and "EligibleTime=" in job, job
             c = ok("cancel_job", {"job_id": job_id})
         finally:
             sh(f"squeue -h -j {job_id} -o %i | grep -q . && scancel {job_id}; true")

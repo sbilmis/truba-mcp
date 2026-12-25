@@ -325,7 +325,11 @@ What guards a submit:
    `/arf/scratch/USERNAME`, and a `--chdir` elsewhere is refused.
 4. **Cancelling is narrow.** By default `cancel_job` cancels only jobs that
    `submit_job` submitted. To allow any of your own jobs, set
-   `cancel = "own"`. Other people's jobs are always refused.
+   `cancel = "own"`. Other people's jobs are always refused. A job that has
+   waited a day or more is not cancelled at first: on TRUBA a waiting job's
+   priority grows with its waiting time (for up to 14 days), and a job
+   submitted again starts from zero. The assistant tells you how long it has
+   waited, and cancels it only if you still want that.
 5. **A local log.** Every submit and cancel is written to a log on your
    computer (`~/.local/state/truba-mcp/submit-log.jsonl`).
 6. **Your approval.** The tools are marked as changing things, so clients ask

@@ -249,3 +249,52 @@ def test_a_link_out_of_scratch_is_caught_on_the_cluster(cluster):
     r = call("submit_job", {"script": GOOD, "workdir": "/arf/scratch/tester/link"})
     assert r.is_error and "is not under" in r.content[0].text
     assert not (tmp_path / "stub.log.submit").exists()
+
+
+# --- a job that has waited long is not cancelled at first ---------------------------
+
+def waiting(accrue="2026-12-22T12:00:00", state="PENDING", reason="Priority",
+            eligible="2026-12-22T11:00:00"):
+    return {"JobId": "777", "JobState": state, "Reason": reason,
+            "SubmitTime": "2026-12-22T10:00:00", "EligibleTime": eligible,
+            "AccrueTime": accrue}
+
+
+NOW = "2026-12-25T12:00:00"
+
+
+def test_long_wait():
+    text = submit.long_wait(waiting(), NOW)
+    assert text.startswith("Not cancelled: job 777 has waited 3 days in the queue "
+                           "(since 2026-12-22 12:00)")
+    assert "this one has 21% of it" in text and "confirm_long_wait=true" in text
+    assert "scontrol update JobId=777 TimeLimit=HH:MM:SS" in text
+    assert submit.long_wait(waiting(accrue="2026-12-25T02:00:00"), NOW) is None  # 10 h
+    assert submit.long_wait(waiting(state="RUNNING"), NOW) is None
+    assert submit.long_wait(waiting(reason="JobHeldUser"), NOW) is None
+    assert submit.long_wait(waiting(reason="DependencyNeverSatisfied"), NOW) is None
+    # Waiting on a dependency or a begin time gains no age.
+    assert submit.long_wait(waiting(accrue="Unknown", eligible="Unknown"), NOW) is None
+    assert "since 2026-12-22 11:00" in submit.long_wait(waiting(accrue="Unknown"), NOW)
+    assert "100% of it" in submit.long_wait(waiting(accrue="2026-11-01T00:00:00"), NOW)
+
+
+def test_cancel_holds_back_a_long_wait_until_confirmed(cluster):
+    tmp_path, _, _ = cluster
+    settings(tmp_path, cancel="own")
+    bin_ = tmp_path / "bin"
+    (bin_ / "date").write_text(f"#!/bin/sh\necho {NOW}\n")
+    (bin_ / "scontrol").write_text(
+        "#!/bin/sh\necho 'JobId=777 JobName=wait job UserId=tester(1) JobState=PENDING "
+        "Reason=Priority SubmitTime=2026-12-22T10:00:00 EligibleTime=2026-12-22T10:00:00 "
+        "AccrueTime=2026-12-22T10:00:00 TimeLimit=1-00:00:00'\n")
+    for f in ("date", "scontrol"):
+        (bin_ / f).chmod(0o755)
+    r = call("cancel_job", {"job_id": "777"})
+    assert r.is_error and "has waited 74 hours" in r.content[0].text
+    assert not (tmp_path / "stub.log.scancel").exists()
+    assert submit.read_log()[-1]["action"] == "cancel-held-back"
+    r = call("cancel_job", {"job_id": "777", "confirm_long_wait": True})
+    assert not r.is_error, r.content
+    assert (tmp_path / "stub.log.scancel").read_text().split() == ["777"]
+    assert submit.read_log()[-1]["action"] == "cancel"

@@ -312,6 +312,10 @@ in the docs, was not open to the account used for checking.
 - A held job cannot be released by users at the moment: TRUBA refuses
   `scontrol release` (checked). Cancel it with `scancel JOBID` and submit it
   again without --hold.
+- A waiting job's priority grows with its waiting time, for up to 14 days
+  (PriorityWeightAge, checked); fair share does not count. Cancelling it and
+  submitting again starts from zero, so change a waiting job instead of
+  cancelling it where possible.
 - To lower a waiting job's time limit, `scontrol update JobId=JOBID
   TimeLimit=HH:MM:SS` works, although it prints an error about interactive
   jobs; `squeue -j JOBID -o %l` shows the new limit (checked).
