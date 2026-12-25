@@ -2,9 +2,8 @@
 
 Bu kılavuz Slurm'e ya da yapay zekâ asistanlarına yeni başlayan TRUBA
 kullanıcıları içindir. Yaklaşık 15 dakikada bir asistanı kendi TRUBA
-hesabınıza bağlarsınız. Burada Claude Code kullanılıyor; Codex, Antigravity ve
-Gemini CLI de aynı şekilde çalışır. Ardından sade bir dille şunları
-sorabilirsiniz:
+hesabınıza bağlarsınız. Burada Claude Code kullanılıyor; Codex ve Antigravity
+de aynı şekilde çalışır. Ardından sade bir dille şunları sorabilirsiniz:
 
 * Kaç çekirdek-saatim kaldı?
 * Bu iş betiği kabul edilir mi, ne zaman başlar?
@@ -51,7 +50,7 @@ kullanıcısı tarafından yazılmıştır. Ayrıntılı başvuru belgesi
    ```
 
 4. **Claude Code** ya da MCP sunucularını destekleyen başka bir asistan:
-   Codex, Antigravity (`agy`), Gemini CLI, Claude Desktop. Bunların komutları
+   Codex, Antigravity (`agy`), Claude Desktop. Bunların komutları
    [README](README.md#install)'de.
 
 ## 2. Asistanı TRUBA'ya bağlayın
@@ -78,7 +77,7 @@ Asistan kullanıcı adınızı, giriş sunucusunu, varsayılan Slurm hesabınız
 Slurm sürümünü söyler. Bunun yerine bir hata bildirirse
 [Sorun giderme](#6-sorun-giderme) bölümüne bakın.
 
-Codex, Antigravity ya da Gemini CLI mı kullanıyorsunuz? Komutları
+Codex ya da Antigravity mi kullanıyorsunuz? Komutları
 [README](README.md#install)'de; aşağıdakilerin hepsi aynı şekilde çalışır.
 
 Projenizin ARF-ACC'ye (kolyoz-cuda, H100 ve H200 GPU'lar) erişimi var mı?

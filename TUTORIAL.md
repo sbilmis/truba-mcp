@@ -1,9 +1,9 @@
 # Tutorial: ask an AI assistant about your TRUBA jobs
 
 This tutorial is for TRUBA users who are new to Slurm or to AI assistants. In
-about 15 minutes you connect an AI assistant (Claude Code here; Codex,
-Antigravity and Gemini CLI work the same way) to your own TRUBA account. You
-can then ask, in plain words, questions like:
+about 15 minutes you connect an AI assistant (Claude Code here; Codex and
+Antigravity work the same way) to your own TRUBA account. You can then ask, in
+plain words, questions like:
 
 * How many core-hours do I have left?
 * Will this job script be accepted, and when would it start?
@@ -48,8 +48,8 @@ full reference, see [README.md](README.md). Türkçesi: [TUTORIAL.tr.md](TUTORIA
    ```
 
 4. **Claude Code**, or another assistant that supports MCP servers: Codex,
-   Antigravity (`agy`), Gemini CLI, Claude Desktop (see [README](README.md#install)
-   for their commands).
+   Antigravity (`agy`), Claude Desktop (see [README](README.md#install) for
+   their commands).
 
 ## 2. Connect the assistant to TRUBA
 
@@ -75,7 +75,7 @@ The assistant answers with your user name, the login node, your default Slurm
 account and the Slurm version. If it reports an error instead, see
 [Troubleshooting](#6-troubleshooting).
 
-Using Codex, Antigravity or Gemini CLI instead? Their commands are in
+Using Codex or Antigravity instead? Their commands are in
 [README](README.md#install); everything below works the same.
 
 Does your project have access to ARF-ACC (kolyoz-cuda, H100 and H200 GPUs)?
