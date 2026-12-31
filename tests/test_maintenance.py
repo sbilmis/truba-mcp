@@ -119,3 +119,10 @@ def test_the_shorter_time_limit_is_offered_only_when_it_helps():
     s = snap(MAINT, now="2027-01-02T07:55:00")
     (e,) = maintenance.effects(s, "orfoz", 3600)
     assert "time limit under" not in e["effect"]
+
+
+def test_hidden():
+    assert not snap(MAINT).hidden
+    sec = sections()
+    sec["RESVHIDDEN"] = ""
+    assert maintenance.parse(sec).hidden

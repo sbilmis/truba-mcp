@@ -167,14 +167,22 @@ def test_partitions_are_consistent():
 
 
 def test_reservations_match_scontrol():
-    """Maintenance and other reservations, as any user sees them; there were none
-    when this was written (2026-12-25), so a planned one is checked offline."""
+    """Maintenance and other reservations, as this user sees them; there were none
+    when this was written (2026-12-25), so a planned one is checked offline. ARF
+    hides from users the reservations they may not use (PrivateData, 2026-12-30),
+    and the tool must say so rather than that none is planned."""
     names = {line.split()[0].split("=", 1)[1]
              for line in sh("scontrol show reservation -o 2>/dev/null").splitlines()
              if line.startswith("ReservationName=")}
+    private = sh("scontrol show config | sed -n 's/^PrivateData *= *//p'").strip().split(",")
+    hidden = "reservations" in private or "all" in private
     out = ok("partitions", {"cluster": "arf"})
     assert {r["name"] for r in out["reservations"]} == names
-    if not names:
+    assert (out.get("reservations_hidden_on") == ["arf"]) == hidden
+    if hidden:
+        assert "only the reservations they may use" in out["note"]
+        assert "No maintenance" not in out["note"]
+    elif not names:
         assert "No maintenance or other reservation is planned" in out["note"]
     for r in out["reservations"]:
         assert r["partitions"] or not r["start"], r

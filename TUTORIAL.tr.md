@@ -135,7 +135,10 @@ kullanabileceğini, QOS'unuzu, disk ve dosya kotanızı görürsünüz.
 
 Süre sınırı planlı bir bakıma denk gelen iş, bakım bitene kadar bekler;
 `check_job_script` ve `why_pending` bunu, bakımdan önce çalışabilmesi için süre
-sınırının ne kadar kısa olması gerektiğiyle birlikte söyler.
+sınırının ne kadar kısa olması gerektiğiyle birlikte söyler. Bu yalnızca
+ARF-ACC'de işler: ARF, kullanıcılara yalnızca kullanabilecekleri rezervasyonları
+gösterir, bu yüzden oradaki bir bakım görünmez ve yanıt bunu belirtir.
+`check_job_script`'in başlama tahmini bakımı yine de hesaba katar.
 
 **Yazılımlar** (`find_module`)
 

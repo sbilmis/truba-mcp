@@ -640,6 +640,43 @@ def test_check_job_script_names_the_maintenance(maint):
     assert "maintenance" not in short
 
 
+# ARF has PrivateData=accounts,jobs,reservations,usage,users and ARF-ACC
+# PrivateData=jobs (2026-12-30): on ARF a user sees no maintenance at all.
+ARF_PRIVATE = "accounts,jobs,reservations,usage,users"
+
+
+def private_data(local, value: str):
+    stub(local, "scontrol", "#!/bin/sh\ncase \"$1 $2\" in\n"
+                            f"  \"show config\") echo 'PrivateData             = {value}'; exit 0 ;;\n"
+                            "esac\n" + STUBS["scontrol"].split("\n", 1)[1])
+
+
+@pytest.mark.parametrize("value,hidden", [(ARF_PRIVATE, True), ("jobs", False),
+                                          ("all", True), ("none", False)])
+def test_partitions_say_when_reservations_are_hidden(local, value, hidden):
+    private_data(local, value)
+    out = call("partitions").structured_content
+    assert out["reservations"] == []
+    if hidden:
+        assert out["reservations_hidden_on"] == ["arf"]
+        assert "No maintenance" not in out["note"]
+        assert "On ARF, Slurm shows a user only the reservations they may use" in out["note"]
+    else:
+        assert "reservations_hidden_on" not in out
+        assert "No maintenance or other reservation is planned." in out["note"]
+
+
+def test_check_job_script_says_a_maintenance_cannot_be_seen(local):
+    private_data(local, ARF_PRIVATE)
+    long = call("check_job_script", {"script": ORFOZ_112.replace(
+        "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 3-00:00:00")}).structured_content
+    assert "maintenance" not in long
+    assert any("cannot be checked" in n for n in long["notes"])
+    short = call("check_job_script", {"script": ORFOZ_112.replace(
+        "#SBATCH -N 1", "#SBATCH -N 1\n#SBATCH -t 10:00:00")}).structured_content
+    assert not any("cannot be checked" in n for n in short["notes"])
+
+
 # --- what TRUBA shows at login ------------------------------------------------------
 
 def write_login(name: str, body: str) -> None:

@@ -1,13 +1,18 @@
 """Reservations on a cluster (planned maintenance, and nodes kept for others),
 and what they mean for a job that would start now.
 
-Any user can read them with scontrol show reservation. A reservation holds a
-set of nodes from its start to its end; a job that needs those nodes starts
-only if it ends before the reservation begins, so a long time limit can keep it
-waiting until the reservation is over. Partitions share nodes on TRUBA (all of
-orfoz is also in debug), so reservations are matched to partitions node by
-node. None existed when this was written (2026-12-25): the format is Slurm
-23.02's, tested offline.
+scontrol show reservation lists them, unless Slurm hides them: with
+"reservations" in PrivateData a user sees only the reservations they may use,
+and a maintenance (Users=root) is not one of them. ARF hides them and ARF-ACC
+does not (checked 2026-12-30); SCRIPT reads PrivateData each time, so the
+tools say when they cannot see a maintenance instead of saying there is none.
+
+A reservation holds a set of nodes from its start to its end; a job that needs
+those nodes starts only if it ends before the reservation begins, so a long
+time limit can keep it waiting until the reservation is over. Partitions share
+nodes on TRUBA (all of orfoz is also in debug), so reservations are matched to
+partitions node by node. None existed when this was written (2026-12-25): the
+format is Slurm 23.02's, tested offline.
 
 Pure functions; SCRIPT is run on the cluster by the server's tools.
 """
@@ -21,9 +26,12 @@ from typing import Any
 
 from .failures import span
 
-# Appended to a tool's remote script. Nothing more than the date is printed
-# when there are no reservations, so the usual case costs one scontrol call.
+# Appended to a tool's remote script. Nothing more than the date (and whether
+# reservations are hidden) is printed when there are none.
 SCRIPT = r"""echo "@@RESVNOW"; date '+%Y-%m-%dT%H:%M:%S'
+case ,$(scontrol show config 2>/dev/null | sed -n 's/^PrivateData *= *//p' | tr -d ' '), in
+    *,reservations,*|*,all,*) echo "@@RESVHIDDEN" ;;
+esac
 resv=$(scontrol show reservation -o 2>/dev/null | grep '^ReservationName=')
 if [ -n "$resv" ]; then
     echo "@@RESV"; printf '%s\n' "$resv"
@@ -39,6 +47,15 @@ fi
 """
 
 TIME_FORMAT = "%Y-%m-%d %H:%M"
+
+# check_job_script mentions that a maintenance cannot be seen only for a job
+# this long or longer; a shorter one rarely runs into one.
+UNSEEN_FROM_S = 86400
+
+
+def hidden_text(where: str) -> str:
+    return (f"On {where}, Slurm shows a user only the reservations they may use, so a "
+            "planned maintenance there does not show here.")
 
 
 def _when(text: str) -> datetime | None:
@@ -87,6 +104,7 @@ class Snapshot:
     now: datetime | None
     reservations: list[Reservation]
     partition_nodes: dict[str, set[str]]
+    hidden: bool = False    # Slurm shows only the reservations the user may use
 
 
 def keyvalues(line: str) -> dict[str, str]:
@@ -123,7 +141,7 @@ def parse(sections: dict[str, str]) -> Snapshot:
                                                    "").splitlines() if n.strip()},
             for_you=bool(by_user) or bool(by_account))
         found.append(r)
-    return Snapshot(now, found, parts)
+    return Snapshot(now, found, parts, hidden="RESVHIDDEN" in sections)
 
 
 def _in_force(r: Reservation, now: datetime | None) -> bool:

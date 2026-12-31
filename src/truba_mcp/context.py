@@ -304,8 +304,9 @@ in the docs, was not open to the account used for checking.
   account uses all the cores it may at once), AssocGrpCPUMinutesLimit (the
   core-hour quota is used up), ReqNodeNotAvail (nodes down or reserved, often
   for maintenance), JobHeldUser (held).
-- Planned maintenance is a reservation: `scontrol show reservation` lists it
-  for every user. A job starts on nodes a maintenance holds only if its time
+- Planned maintenance is a reservation. `scontrol show reservation` lists it
+  on ARF-ACC; ARF shows users only the reservations they may use, so a
+  maintenance there does not show (PrivateData, checked). A job starts on nodes a maintenance holds only if its time
   limit ends before the maintenance begins; otherwise it waits until the
   maintenance is over. A shorter time limit, set before submitting or with
   `scontrol update` below, can let it run first.

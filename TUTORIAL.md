@@ -128,7 +128,10 @@ same time, your QOS, and your disk and file quota.
 
 A job whose time limit runs into a planned maintenance waits until the
 maintenance is over; `check_job_script` and `why_pending` tell you, and how
-short the time limit must be to run before it.
+short the time limit must be to run before it. This works on ARF-ACC only: ARF
+shows users only the reservations they may use, so a maintenance there does
+not show, and the answer says so. The start estimate of `check_job_script`
+still allows for it.
 
 **Software** (`find_module`)
 

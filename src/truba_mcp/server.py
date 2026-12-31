@@ -68,7 +68,9 @@ check_job_script runs sbatch --test-only, which applies TRUBA's submit rules
 without submitting, and compares the job with how many cores its account may
 use at the same time, which sbatch --test-only does not check (core_limit in
 its result). Planned maintenance is a reservation: partitions lists it, and
-check_job_script and why_pending say when a job's time limit runs into it.
+check_job_script and why_pending say when a job's time limit runs into it,
+where Slurm lets users see it (ARF-ACC); on ARF it does not, and partitions
+says so instead of saying none is planned.
 
 When a job failed, why_failed names the cause from its state and the end of
 its output, with TRUBA's fix.
@@ -518,7 +520,8 @@ async def why_pending(job_id: str = "", cluster: AnyCluster = "auto") -> dict[st
     the user's waiting jobs (up to 20 per cluster), on ARF and ARF-ACC. A job
     whose time limit runs into a planned maintenance (or another reservation)
     on its partition's nodes gets a maintenance entry: the dates, and the time
-    limit that would let it run before.
+    limit that would let it run before. On ARF, Slurm hides a maintenance from
+    users: there the job's reason (usually ReqNodeNotAvail) is the only sign.
     """
     if job_id:
         _job_id(job_id)
@@ -966,19 +969,29 @@ async def partitions(cluster: AllClusters = "all") -> dict[str, Any]:
     memory per core, maximum time, default time, QOS). Also the reservations:
     planned maintenance and nodes kept for others, when they start and end and
     how many nodes of each partition they hold (scontrol show reservation).
+    On a cluster where Slurm shows users only the reservations they may use
+    (ARF), a maintenance cannot be seen: reservations_hidden_on names it.
     """
     script = (r"sinfo -h -o $'%P\t%a\t%l\t%D\t%C'" + "\n" +
               'echo "@@SCONTROL"\nscontrol show partition -o\n' + maintenance.SCRIPT)
     results, errors = await _each(cluster, lambda c: _partitions(script, c))
     resv = [{"cluster": c, **r} for c in results for r in results[c][1]]
+    hidden = [c for c in results if results[c][2]]
+    seen = [c for c in results if not results[c][2]]
     out: dict[str, Any] = {"partitions": [p for c in results for p in results[c][0]],
                            "reservations": resv,
                            "note": ("Idle cores are not always free: nodes planned for a "
                                     "waiting higher-priority job (plnd), reserved (resv) or "
                                     "drained count differently.")}
-    if not resv:
-        out["note"] += " No maintenance or other reservation is planned."
-    elif any(r["maintenance"] for r in resv):
+    if not resv and seen:
+        out["note"] += (" No maintenance or other reservation is planned"
+                        + (f" on {_names(seen)}." if hidden else "."))
+    if hidden:
+        out["reservations_hidden_on"] = hidden
+        out["note"] += (" " + maintenance.hidden_text(_names(hidden)) + " Slurm's start "
+                        "estimate (check_job_script) still allows for one, and a job that "
+                        "waits for one usually shows the reason ReqNodeNotAvail.")
+    if any(r["maintenance"] for r in resv):
         out["note"] += (" A job runs on nodes held by a maintenance only if it ends before "
                         "the maintenance starts: give long jobs a time limit that ends "
                         "before it, or they wait until it is over.")
@@ -990,7 +1003,12 @@ async def partitions(cluster: AllClusters = "all") -> dict[str, Any]:
     return out
 
 
-async def _partitions(script: str, c: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _names(clusters: list[str]) -> str:
+    return " and ".join(CLUSTER_NAMES[c] for c in clusters)
+
+
+async def _partitions(script: str, c: str) -> tuple[list[dict[str, Any]],
+                                                    list[dict[str, Any]], bool]:
     out, err, rc = await _run(script, cluster=c)
     if rc != 0:
         raise _fail(err, "sinfo failed")
@@ -1016,7 +1034,8 @@ async def _partitions(script: str, c: str) -> tuple[list[dict[str, Any]], list[d
             "max_nodes_per_job": kv.get("MaxNodes", ""),
             "qos": kv.get("QoS", ""), "state": kv.get("State", ""),
         })
-    return result, maintenance.summary(maintenance.parse(sec))
+    snap = maintenance.parse(sec)
+    return result, maintenance.summary(snap), snap.hidden
 
 
 TEST_RE = re.compile(r"Job (\d+) to start at (\S+) using (\d+) processors on nodes (\S+) "
@@ -1072,7 +1091,8 @@ CHECK_JOB_SCRIPT_DOC = """Check a Slurm job script against TRUBA's rules and est
     A job whose time limit, started now, would run into a planned maintenance
     (or another reservation) on its partition's nodes gets a maintenance entry,
     also given in notes: the dates, how many nodes it holds, and the time limit
-    that would let the job run before it.
+    that would let the job run before it. On ARF, Slurm hides a maintenance
+    from users; a job of a day or more gets a note that it cannot be checked.
 
     A large job (several nodes, or a day or more) that the user has not run to
     completion under the same job name in the last 30 days gets test_first:
@@ -1267,11 +1287,16 @@ fi
         part = m.group(5)
         secs = (rules.walltime_seconds(lint["directives"].get("time", ""))
                 or rules.DEFAULT_TIME_S.get(part))
-        held = maintenance.effects(maintenance.parse(resv), part, secs)
+        snap = maintenance.parse(resv)
+        held = maintenance.effects(snap, part, secs)
         if held:
             result["maintenance"] = held
             notes.extend(e["effect"] for e in held)
             notes.append("Slurm's start estimate already allows for this.")
+        elif snap.hidden and secs and secs >= maintenance.UNSEEN_FROM_S:
+            notes.append(maintenance.hidden_text(CLUSTER_NAMES[on]) + " Whether this "
+                         "job's time limit runs into one cannot be checked; Slurm's start "
+                         "estimate allows for it.")
         nodes = lint["directives"].get("nodes", "1").split("-")[0]
         test = rules.test_first(part, int(nodes) if nodes.isdigit() else 1, secs,
                                 est["cpus"])
